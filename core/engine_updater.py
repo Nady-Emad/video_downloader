@@ -7,7 +7,7 @@ from typing import Callable, List, Tuple
 
 from utils.system_info import is_frozen
 
-PACKAGES = ["yt-dlp[default,curl-cffi]", "gallery-dl", "you-get", "pytubefix"]
+PACKAGES = ["yt-dlp[default]", "gallery-dl", "you-get", "pytubefix"]
 FROZEN_MESSAGE = ("This is a packaged (exe) build: the engines are inside it and cannot be updated in place. "
                   "Run make_exe.bat again (it installs the newest versions) or use the Python version of the app.")
 

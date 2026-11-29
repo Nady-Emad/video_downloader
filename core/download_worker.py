@@ -175,10 +175,11 @@ _INFO_MAX = 32
 
 
 def _cached_info(url: str) -> Any:
+    import copy
     import time
     hit = _INFO_CACHE.get(url)
     if hit and time.monotonic() - hit[0] < _INFO_TTL:
-        return hit[1]
+        return copy.deepcopy(hit[1])        # every analysis gets its own object; no state is shared between them
     _INFO_CACHE.pop(url, None)
     return None
 
@@ -187,7 +188,8 @@ def _store_info(url: str, info: Any) -> None:
     import time
     if len(_INFO_CACHE) >= _INFO_MAX:
         _INFO_CACHE.pop(min(_INFO_CACHE, key=lambda k: _INFO_CACHE[k][0]), None)
-    _INFO_CACHE[url] = (time.monotonic(), info)
+    import copy
+    _INFO_CACHE[url] = (time.monotonic(), copy.deepcopy(info))
 
 
 class InfoWorker(QThread):
@@ -200,6 +202,7 @@ class InfoWorker(QThread):
     def __init__(self, url: str, cookies: CookieConfig, parent: Optional[Any] = None) -> None:
         super().__init__(parent)
         self.url = url
+        self.request_id = 0              # set by the window: which analysis this worker belongs to
         self._cookies = cookies
 
     def run(self) -> None:

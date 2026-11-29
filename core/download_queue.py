@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator, List, Optional, Set
+from typing import Iterator, List, Optional, Set, Tuple
 
 from core.quality_manager import QualitySpec
 from utils.logger import get_logger
@@ -31,6 +31,15 @@ class TaskStatus:
     OPEN = {PENDING, EXTRACTING, DOWNLOADING, PAUSED, INTERRUPTED}     # block duplicates while in these states
     FINISHED = {COMPLETED, CANCELLED}
     ALL = (PENDING, EXTRACTING, DOWNLOADING, COMPLETED, FAILED, CANCELLED, PAUSED, INTERRUPTED)
+
+
+def snapshot_thumbnail(snapshot: str) -> str:
+    """The artwork URL saved with a queued track, so cards have a picture before (and after) the task runs."""
+    try:
+        data = json.loads(snapshot) if snapshot else {}
+        return str((data.get("track") or {}).get("thumbnail") or data.get("thumbnail") or "")
+    except (ValueError, AttributeError):
+        return ""
 
 
 class QueueError(Exception):
@@ -59,7 +68,12 @@ class QueueTask:
     seq: int = 0
     thumbnail: str = ""             # URL (display only, not persisted)
     playlist_items: str = ""        # "1,3,5": only these playlist items; empty means the whole playlist
+    snapshot: str = ""              # JSON copy of what the user saw when queueing (title, ids, urls, selection)
     waiting_network: bool = False   # paused because the connection dropped; auto-resumes when it is back
+    speed: float = 0.0              # bytes/s, display only (not persisted)
+    eta: Optional[int] = None       # seconds, display only
+    total_bytes: int = 0            # size of the file being downloaded, when the engine knows it
+    downloaded_bytes: int = 0
 
     @property
     def format_label(self) -> str:
@@ -73,7 +87,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS queue_tasks (
     id TEXT PRIMARY KEY, seq INTEGER NOT NULL, url TEXT NOT NULL, spec_json TEXT NOT NULL,
     dest_dir TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, error TEXT NOT NULL DEFAULT '',
-    priority INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', playlist_items TEXT NOT NULL DEFAULT ''
+    priority INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', playlist_items TEXT NOT NULL DEFAULT '',
+    snapshot TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -109,6 +124,8 @@ class DownloadQueue:
                 columns = {row[1] for row in conn.execute("PRAGMA table_info(queue_tasks)")}
                 if "playlist_items" not in columns:      # database created by an older version
                     conn.execute("ALTER TABLE queue_tasks ADD COLUMN playlist_items TEXT NOT NULL DEFAULT ''")
+                if "snapshot" not in columns:
+                    conn.execute("ALTER TABLE queue_tasks ADD COLUMN snapshot TEXT NOT NULL DEFAULT ''")
         except sqlite3.Error as exc:
             log.error("Queue database unavailable, running without persistence: %s", exc)
             self.db_path = None
@@ -118,7 +135,7 @@ class DownloadQueue:
         try:
             with self._conn() as conn:
                 rows = conn.execute(
-                    "SELECT id, seq, url, spec_json, dest_dir, status, created_at, error, priority, title, playlist_items "
+                    "SELECT id, seq, url, spec_json, dest_dir, status, created_at, error, priority, title, playlist_items, snapshot "
                     "FROM queue_tasks ORDER BY seq").fetchall()
         except sqlite3.Error as exc:
             log.error("Could not recover the queue: %s", exc)
@@ -133,8 +150,9 @@ class DownloadQueue:
                 status = TaskStatus.PENDING
             self._tasks.append(QueueTask(
                 id=row[0], seq=row[1], url=row[2], quality=spec, dest_dir=row[4], status=status,
-                created_at=row[6], error=row[7], priority=row[8], title=row[9], playlist_items=row[10] or "",
+                created_at=row[6], error=row[7], priority=row[8], title=row[9], playlist_items=row[10] or "", snapshot=row[11] or "",
             ))
+            self._tasks[-1].thumbnail = snapshot_thumbnail(row[11] or "")
             self._next_seq = max(self._next_seq, row[1] + 1)
 
     def _persist(self, task: QueueTask) -> None:
@@ -147,11 +165,25 @@ class DownloadQueue:
                 else:
                     conn.execute(
                         "INSERT OR REPLACE INTO queue_tasks (id, seq, url, spec_json, dest_dir, status, "
-                        "created_at, error, priority, title, playlist_items) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        "created_at, error, priority, title, playlist_items, snapshot) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (task.id, task.seq, task.url, json.dumps(task.quality.to_dict()), task.dest_dir,
-                         task.status, task.created_at, task.error, task.priority, task.title, task.playlist_items))
+                         task.status, task.created_at, task.error, task.priority, task.title, task.playlist_items,
+                         task.snapshot))
         except sqlite3.Error as exc:
             log.error("Could not persist queue task: %s", exc)
+
+    def _persist_many(self, tasks: List[QueueTask]) -> None:
+        if not self.db_path or not tasks:
+            return
+        try:
+            with self._conn() as conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO queue_tasks (id, seq, url, spec_json, dest_dir, status, created_at, error, "
+                    "priority, title, playlist_items, snapshot) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [(t.id, t.seq, t.url, json.dumps(t.quality.to_dict()), t.dest_dir, t.status, t.created_at, t.error,
+                      t.priority, t.title, t.playlist_items, t.snapshot) for t in tasks])
+        except sqlite3.Error as exc:
+            log.error("Could not persist queue tasks: %s", exc)
 
     def _forget(self, task_id: str) -> None:
         if not self.db_path:
@@ -185,18 +217,54 @@ class DownloadQueue:
 
     # ------------------------------------------------------------------ mutations
     def add(self, url: str, quality: QualitySpec, dest_dir: str, priority: int = 0,
-            playlist_items: str = "") -> QueueTask:
+            playlist_items: str = "", snapshot: str = "", title: str = "") -> QueueTask:
         with self._lock:
             task = QueueTask(url=url, quality=quality, dest_dir=str(dest_dir), priority=priority,
-                             playlist_items=playlist_items)
+                             playlist_items=playlist_items, snapshot=snapshot, title=title)
             key = task.duplicate_key()
             if any(t.status in TaskStatus.OPEN and t.duplicate_key() == key for t in self._tasks):
                 raise DuplicateTaskError("This URL is already in the queue with the same settings.")
             task.seq = self._next_seq
             self._next_seq += 1
+            task.thumbnail = snapshot_thumbnail(snapshot)
             self._tasks.append(task)
             self._persist(task)
             return task
+
+    def add_many(self, items: List[dict]) -> Tuple[List[QueueTask], int]:
+        """Add several independent tasks in one go (one database transaction). Each item: url, quality, dest_dir,
+        priority, snapshot, title, playlist_items. Duplicates of open tasks are skipped, never replaced.
+        Returns (added tasks, number of duplicates skipped)."""
+        added: List[QueueTask] = []
+        skipped = 0
+        with self._lock:
+            known = {t.duplicate_key() for t in self._tasks if t.status in TaskStatus.OPEN}
+            for item in items:
+                task = QueueTask(url=item["url"], quality=item["quality"], dest_dir=str(item["dest_dir"]),
+                                 priority=item.get("priority", 0), playlist_items=item.get("playlist_items", ""),
+                                 snapshot=item.get("snapshot", ""), title=item.get("title", ""))
+                key = task.duplicate_key()
+                if key in known:
+                    skipped += 1
+                    continue
+                known.add(key)
+                task.seq = self._next_seq
+                self._next_seq += 1
+                task.thumbnail = snapshot_thumbnail(task.snapshot)
+                self._tasks.append(task)
+                added.append(task)
+            self._persist_many(added)
+        return added, skipped
+
+    def set_quality(self, task_id: str, quality: QualitySpec) -> bool:
+        """Change the quality of ONE task. Other tasks (even from the same playlist) keep theirs."""
+        with self._lock:
+            task = self.get(task_id)
+            if task is None or task.status in TaskStatus.FINISHED:
+                return False
+            task.quality = quality
+            self._persist(task)
+            return True
 
     def set_status(self, task_id: str, status: str, error: str = "") -> Optional[QueueTask]:
         with self._lock:
@@ -205,6 +273,8 @@ class DownloadQueue:
                 return None
             task.status = status
             task.error = error
+            if status not in TaskStatus.ACTIVE:
+                task.speed, task.eta = 0.0, None        # no stale speed / ETA on a card that is not downloading
             if status == TaskStatus.COMPLETED:
                 task.progress = 100.0
             self._persist(task)

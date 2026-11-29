@@ -132,6 +132,7 @@ class PlaylistEntry:
     status: str = "ok"                   # ok | loading (metadata still being resolved) | deleted | private |
                                          # unavailable | rate_limited | failed
     error: str = ""                      # readable reason when status is not ok/loading
+    max_height: Optional[int] = None     # tallest video format the item offers, when known
 
     @property
     def needs_metadata(self) -> bool:

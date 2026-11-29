@@ -1,8 +1,9 @@
 """Central coordinator between the GUI, the queue and the worker threads."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
@@ -47,6 +48,10 @@ class DownloadManager(QObject):
         self._workers: Dict[str, DownloadWorker] = {}
         self._finishing: List[DownloadWorker] = []   # done but QThread not yet finished: keep alive
         self._paused = False
+        self._pause_requested: set = set()        # tasks asked to pause that are still stopping
+        self._resume_after_pause: set = set()     # ... and that Resume All already asked to continue
+        self._restart_after_cancel: set = set()   # tasks cancelled only to restart them with a new quality
+        self._delete_after_cancel: set = set()    # running tasks the user deleted: removed once they have stopped
         self._probe: Optional[NetworkProbe] = None
         self.errors = ErrorStore()
         self._schedule_notified = False
@@ -130,7 +135,8 @@ class DownloadManager(QObject):
 
     # ------------------------------------------------------------------ adding
     def add_task(self, url: str, quality: QualitySpec, dest_dir: Optional[str] = None,
-                 priority: int = 0, playlist_items: str = "") -> Optional[QueueTask]:
+                 priority: int = 0, playlist_items: str = "",
+                 snapshot: Optional[dict] = None) -> Optional[QueueTask]:
         try:
             cleaned = validate_url(url)
         except ValueError as exc:
@@ -138,7 +144,9 @@ class DownloadManager(QObject):
             return None
         destination = str(Path(dest_dir or str(self.settings.get("download_dir"))).expanduser())
         try:
-            task = self.queue.add(cleaned, quality, destination, priority, playlist_items)
+            task = self.queue.add(cleaned, quality, destination, priority, playlist_items,
+                                  snapshot=json.dumps(snapshot, ensure_ascii=False) if snapshot else "",
+                                  title=str((snapshot or {}).get("title") or ""))
         except DuplicateTaskError as exc:
             self.emit_log("WARNING", f"{exc} ({cleaned})")
             return None
@@ -147,6 +155,77 @@ class DownloadManager(QObject):
         if self.settings.get("auto_process_queue") and not self._paused:
             self.pump()
         return task
+
+    def add_playlist_tracks(self, playlist: dict, tracks: List[dict], quality: QualitySpec,
+                            dest_dir: Optional[str] = None, priority: int = 0) -> Tuple[int, int]:
+        """Turn a playlist into one independent task per track. Every task owns a private copy of its metadata
+        (id, url, title, thumbnail, duration, position) and of the quality settings, so nothing is shared between
+        the tracks or with the screen they were chosen on. Returns (tasks added, duplicates skipped)."""
+        destination = str(Path(dest_dir or str(self.settings.get("download_dir"))).expanduser())
+        total = int(playlist.get("total") or len(tracks))
+        items = []
+        for track in tracks:
+            try:
+                url = validate_url(str(track.get("url") or ""))
+            except ValueError:
+                continue                                   # a track without a usable link cannot be downloaded
+            snapshot = {"version": 2, "kind": "track", "playlist": {**playlist, "total": total},
+                        "track": dict(track), "title": str(track.get("title") or "")}
+            items.append({"url": url, "quality": QualitySpec.from_dict(quality.to_dict()), "dest_dir": destination,
+                          "priority": priority, "title": str(track.get("title") or ""),
+                          "snapshot": json.dumps(snapshot, ensure_ascii=False)})
+        added, skipped = self.queue.add_many(items)
+        if added:
+            self.emit_log("INFO", f"Added {len(added)} track(s) of \"{playlist.get('title') or 'playlist'}\" to the queue"
+                                  + (f" ({skipped} already queued)." if skipped else "."))
+            self.queue_changed.emit()
+            if self.settings.get("auto_process_queue") and not self._paused:
+                self.pump()
+        elif skipped:
+            self.emit_log("WARNING", f"All {skipped} track(s) of this playlist are already in the queue.")
+        return len(added), skipped
+
+    def pause_all(self) -> int:
+        """Global pause: running downloads stop (progress is kept), waiting ones are held back, nothing is removed."""
+        self._set_paused(True)
+        count = len(self._workers)
+        for task_id in list(self._workers):
+            self.pause_task(task_id)
+        self.emit_log("INFO", f"All downloads paused ({count} running).")
+        self.queue_changed.emit()
+        return count
+
+    def resume_all(self) -> int:
+        """Global resume: every paused task goes back to waiting and the queue runs again, within max_concurrent.
+        Finished tasks are untouched and no task is duplicated."""
+        resumed = 0
+        for task in list(self.queue.tasks()):
+            if task.status in (TaskStatus.PAUSED, TaskStatus.INTERRUPTED) and self.queue.resume_task(task.id):
+                resumed += 1
+        self._resume_after_pause.update(self._pause_requested)      # tasks still stopping resume once they stop
+        self._set_paused(False)
+        self._update_net_timer()
+        self.emit_log("INFO", f"Resuming all downloads ({resumed} paused task(s)).")
+        self.queue_changed.emit()
+        self.pump()
+        return resumed
+
+    def change_quality(self, task_id: str, quality: QualitySpec, restart: bool = False) -> str:
+        """Change ONE task's quality. Returns "changed", "needs_restart" (the task is downloading and `restart`
+        was not confirmed), "restarting" or "unavailable"."""
+        task = self.queue.get(task_id)
+        if task is None or task.status in TaskStatus.FINISHED:
+            return "unavailable"
+        if task_id in self._workers:
+            if not restart:
+                return "needs_restart"
+            self.queue.set_quality(task_id, quality)
+            self._restart_after_cancel.add(task_id)
+            self.cancel_task(task_id, keep_partial=False)       # partial data of another format cannot be reused
+            return "restarting"
+        self.queue.set_quality(task_id, quality)
+        self.queue_changed.emit()
+        return "changed"
 
     def is_paused(self) -> bool:
         return self._paused
@@ -211,6 +290,11 @@ class DownloadManager(QObject):
         percent = getattr(info, "percent", -1.0)
         if percent >= 0:
             self.queue.update_info(task_id, progress=float(percent))
+        downloading = getattr(info, "stage", "downloading") == "downloading"
+        self.queue.update_info(task_id, speed=float(getattr(info, "speed", 0.0) or 0.0) if downloading else 0.0,
+                               eta=getattr(info, "eta", None) if downloading else None,
+                               total_bytes=int(getattr(info, "total", 0) or 0),
+                               downloaded_bytes=int(getattr(info, "downloaded", 0) or 0))
         self.progress.emit(task_id, info)
 
     def _on_worker_status(self, task_id: str, status: str, detail: str) -> None:
@@ -255,6 +339,18 @@ class DownloadManager(QObject):
         worker = self._workers.pop(task_id, None)
         if worker is not None:
             self._finishing.append(worker)   # released in _on_thread_finished, after run() has returned
+        self._pause_requested.discard(task_id)
+        if task_id in self._resume_after_pause:      # Resume All was pressed while this task was still stopping
+            self._resume_after_pause.discard(task_id)
+            if status == TaskStatus.PAUSED:
+                self.queue.resume_task(task_id)
+        if task_id in self._delete_after_cancel:     # deleted while running: gone as soon as the worker has stopped
+            self._delete_after_cancel.discard(task_id)
+            self.remove_task(task_id)
+        if task_id in self._restart_after_cancel:    # quality changed while downloading: start again with the new one
+            self._restart_after_cancel.discard(task_id)
+            if status == TaskStatus.CANCELLED:
+                self.queue.retry(task_id)
         self.task_updated.emit(task_id)
         self.queue_changed.emit()
         self.task_finished.emit(task_id, status, message)
@@ -290,6 +386,7 @@ class DownloadManager(QObject):
         worker = self._workers.get(task_id)
         if worker is not None:
             self.emit_log("INFO", "Pausing... the progress will be saved.")
+            self._pause_requested.add(task_id)
             worker.request_pause()
             return True
         ok = self.queue.pause_task(task_id)
@@ -324,6 +421,13 @@ class DownloadManager(QObject):
             self._update_net_timer()
             self.queue_changed.emit()
         return ok
+
+    def delete_task(self, task_id: str) -> bool:
+        """Delete ONE task (cancelling it first when it is running). Other tasks are not touched."""
+        if task_id in self._workers:
+            self._delete_after_cancel.add(task_id)
+            return self.cancel_task(task_id, keep_partial=False)
+        return self.remove_task(task_id)
 
     def clear_completed(self) -> int:
         count = self.queue.clear_completed()

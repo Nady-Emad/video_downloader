@@ -238,6 +238,8 @@ class YtdlpEngine(BaseEngine):
         entry.duration = _int(data.get("duration")) or entry.duration
         entry.size = _int(data.get("filesize") or data.get("filesize_approx")) or entry.size
         entry.uploader = str(data.get("uploader") or data.get("channel") or entry.uploader or "")
+        heights = [_int(f.get("height")) or 0 for f in (data.get("formats") or []) if isinstance(f, dict)]
+        entry.max_height = max(heights + [_int(data.get("height")) or 0]) or entry.max_height
         entry.status, entry.error = "ok", ""
 
     def resolve_entries(self, info: MediaInfo, cookies: Any, log_cb: LogCallback,

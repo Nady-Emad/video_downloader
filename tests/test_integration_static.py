@@ -126,12 +126,40 @@ def test_reanalysis_state_is_reset_after_queueing():
     """Regression: pasting the same link again after a download must be analysed again."""
     import pathlib
     src = (pathlib.Path(__file__).resolve().parents[1] / "gui" / "main_window.py").read_text(encoding="utf-8")
-    assert "def _reset_analysis" in src and src.count("self._reset_analysis()") >= 2
+    assert "def reset_downloader_view" in src and "self.reset_downloader_view()" in src
     assert "_analysis_in_flight" in src and "def _analyze_now" in src
 
 
 def test_window_returns_to_ready_state_after_downloads_finish():
     import pathlib
     src = (pathlib.Path(__file__).resolve().parents[1] / "gui" / "main_window.py").read_text(encoding="utf-8")
-    assert "def _back_to_ready_state" in src and "QTimer.singleShot(1500, self._back_to_ready_state)" in src
-    assert "def _after_queued" in src and "_playlist_is_downloading" in src
+    assert "def _submit" in src and "def reset_downloader_view" in src
+    # the screen is reset only after the queue accepted the work (failure keeps the analysis for a retry)
+    body = src[src.index("def _submit"):src.index("def _queue_urls")]
+    assert body.index("self._queue_urls(") < body.index("self.reset_downloader_view()")
+    assert "except Exception" in body and "_back_to_ready_state" not in src
+    assert "self.analyze_button.clicked.connect(self._analyze_clicked)" in src
+
+
+def test_window_uses_request_identity_and_task_owned_playlist_panel():
+    """The Qt window cannot run here, so its wiring is checked structurally."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parents[1] / "gui" / "main_window.py").read_text(encoding="utf-8")
+    for needle in ("self._gate.begin(url)", "def _from_current_analysis", "quick.request_id = request_id",
+                   "worker.request_id = request_id", "self._discard_stale_analysis(text)",
+                   "task_id == self._panel_task_id", "def _playlist_tracks", "copy.deepcopy(info)"):
+        assert needle in src, needle
+    for slot in ("_on_info_ready", "_on_info_failed", "_on_entry_updated", "_on_resolve_progress",
+                 "_on_resolve_summary", "_on_quick_preview"):
+        body = src.split(f"def {slot}(")[1].split("\n    def ")[0]
+        assert "_from_current_analysis()" in body, f"{slot} does not check which analysis the worker belongs to"
+
+
+def test_analyze_button_forces_a_refresh_and_auto_analysis_is_on_by_default():
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1]
+    src = (root / "gui" / "main_window.py").read_text(encoding="utf-8")
+    assert "self._analyze(force=True)" in src and "def _analyze_now(self, force: bool = False)" in src
+    assert "self._info_cache.pop(url, None)" in src
+    from config.settings import DEFAULTS
+    assert DEFAULTS["analyze_on_paste"] is True

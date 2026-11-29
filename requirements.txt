@@ -2,7 +2,8 @@
 # because sites change often, so upgrade them first when downloads start failing:
 #   pip install -U yt-dlp pytubefix gallery-dl you-get
 PyQt6>=6.5,<7
-yt-dlp[default,curl-cffi]>=2025.1.1   # default: YouTube JS solver; curl-cffi: browser impersonation (TikTok etc.)
+yt-dlp[default]>=2025.1.1      # default: YouTube JS solver. curl-cffi (browser impersonation) is installed separately and optionally:
+                               #   see requirements-optional.txt - it has no wheel for some Python versions and must never block the build
 certifi>=2024.2.2              # CA bundle for HTTPS (also bundled into the exe)
 truststore>=0.9; sys_platform == "win32"   # optional: use the Windows certificate store
 pytubefix>=6.0

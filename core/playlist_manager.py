@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
@@ -44,6 +45,7 @@ def entry_stem(template: str, entry: PlaylistEntry, total: int, playlist_title: 
 
 
 _MANIFEST = ".vd_done.json"
+_MANIFEST_LOCK = threading.Lock()      # several track tasks of one playlist finish in the same folder
 
 
 def _load_manifest(folder: Path) -> dict:
@@ -68,14 +70,15 @@ def mark_finished(folder: Path, key: str, file_path: Path) -> None:
     """Remember that this item is done, so Pause/Resume, a restart or Retry continues instead of starting over."""
     if not key:
         return
-    data = _load_manifest(folder)
-    data[str(key)] = Path(file_path).name
-    try:
-        tmp = Path(folder) / (_MANIFEST + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=0), encoding="utf-8")
-        tmp.replace(Path(folder) / _MANIFEST)
-    except OSError:
-        pass                      # progress tracking is a convenience; never fail a download because of it
+    with _MANIFEST_LOCK:
+        data = _load_manifest(folder)
+        data[str(key)] = Path(file_path).name
+        try:
+            tmp = Path(folder) / (_MANIFEST + ".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=0), encoding="utf-8")
+            tmp.replace(Path(folder) / _MANIFEST)
+        except OSError:
+            pass                  # progress tracking is a convenience; never fail a download because of it
 
 
 def already_downloaded(folder: Path, stem: str) -> bool:

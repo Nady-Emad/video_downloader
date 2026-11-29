@@ -17,7 +17,7 @@ from core.fallback_manager import DownloadFailed, FallbackManager
 from core.ffmpeg_manager import FfmpegManager
 from core.platform_detector import YOUTUBE, detect_platform, is_playlist_url, playlist_target
 from engines.base_engine import (
-    BaseEngine, CancelToken, DownloadCancelled, DownloadResult, MediaInfo, ProgressInfo,
+    BaseEngine, CancelToken, DownloadCancelled, DownloadResult, MediaInfo, PlaylistEntry, ProgressInfo,
 )
 from utils import file_manager
 from utils.logger import get_logger
@@ -65,9 +65,36 @@ class TaskRunner:
             retry_delay=float(settings.get("retry_delay", 3)), conflict_policy=str(settings.get("conflict_policy", "rename")),
         )
 
+    def _snapshot(self) -> dict:
+        try:
+            data = json.loads(self.task.snapshot) if self.task.snapshot else {}
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+
+    def _select_entries(self, info: MediaInfo, wanted: set) -> list:
+        """The tracks this task owns. The selection saved when the task was queued (track ids / urls) wins over
+        positions, so a playlist that was re-ordered or grew meanwhile still yields exactly the chosen tracks."""
+        snap = self._snapshot()
+        chosen = [t for t in snap.get("selected", []) if isinstance(t, dict)] if not snap.get("whole", True) else []
+        if chosen:
+            ids = {str(t["id"]) for t in chosen if t.get("id")}
+            urls = {str(t["url"]) for t in chosen if t.get("url")}
+            matched = [e for e in info.entries if (e.id and str(e.id) in ids) or (e.url and e.url in urls)]
+            if matched:
+                if len(matched) != len(chosen):
+                    self.cb.log("WARNING", f"{len(chosen) - len(matched)} of the {len(chosen)} tracks chosen when this "
+                                           "playlist was queued are no longer in it.")
+                return matched
+            self.cb.log("WARNING", "The tracks chosen when this playlist was queued were not found; "
+                                   "using the saved positions instead.")
+        return [e for e in info.entries if not wanted or e.index in wanted]
+
     @staticmethod
     def _finished_by_prefix(folder: Path, template: str, entry: Any, total: int, playlist: str) -> bool:
         """Folders downloaded before the progress file existed: a finished track is recognised by its number prefix."""
+        if (Path(folder) / ".vd_done.json").exists():
+            return False               # the progress file is authoritative; a number prefix could belong to another playlist
         marker = "TITLEMARK"
         rendered = file_manager.render_filename(template, title=marker, index=entry.index, total=total,
                                                 media_id=entry.id, playlist=playlist)
@@ -171,6 +198,14 @@ class TaskRunner:
         platform = detect_platform(url)
         self.cb.log("INFO", f"Platform detected: {platform}.")
         self.cb.log("INFO", f"Authentication: {self.cookies.describe()}.")
+        track_info = self._track_as_playlist_info(url)
+        if track_info is not None:         # one track of a playlist, queued as its own task: no extra lookup needed
+            self.cb.title(track_info.entries[0].title)
+            if track_info.entries[0].thumbnail:
+                self.cb.thumbnail(track_info.entries[0].thumbnail)
+            self.cb.status(TaskStatus.DOWNLOADING, "")
+            return self._run_playlist(url, platform, track_info,
+                                      numbering_total=int(self._snapshot().get("playlist", {}).get("total") or 1))
         info = self._fetch_info(platform)
         if info and info.title:
             self.cb.title(info.title)
@@ -208,12 +243,28 @@ class TaskRunner:
                      thumbnail=info.thumbnail if info else "")
         return TaskStatus.COMPLETED, ""
 
-    def _run_playlist(self, url: str, platform: str, info: MediaInfo) -> Tuple[str, str]:
+    def _track_as_playlist_info(self, url: str) -> Optional[MediaInfo]:
+        """For a task created from one playlist track: a one-entry playlist built from the saved snapshot. The track is
+        then downloaded exactly like inside a full playlist run (same folder, same numbering, same progress file)."""
+        snap = self._snapshot()
+        if snap.get("kind") != "track":
+            return None
+        playlist, track = snap.get("playlist") or {}, snap.get("track") or {}
+        entry = PlaylistEntry(index=int(track.get("index") or 1), title=str(track.get("title") or ""),
+                              url=str(track.get("url") or url), available=True, id=str(track.get("id") or ""),
+                              thumbnail=str(track.get("thumbnail") or ""), duration=track.get("duration"),
+                              uploader=str(track.get("uploader") or ""))
+        return MediaInfo(url=str(playlist.get("url") or url), title=str(playlist.get("title") or ""),
+                         id=str(playlist.get("id") or ""), thumbnail=str(playlist.get("thumbnail") or ""),
+                         is_playlist=True, entries=[entry])
+
+    def _run_playlist(self, url: str, platform: str, info: MediaInfo, numbering_total: int = 0) -> Tuple[str, str]:
         folder = file_manager.ensure_dir(playlist_manager.playlist_folder(info, self._dest()))
         wanted = {int(p) for p in self.task.playlist_items.split(",") if p.strip().isdigit()}
-        entries = [e for e in info.entries if not wanted or e.index in wanted]
+        entries = self._select_entries(info, wanted)
+        wanted = wanted or ({e.index for e in entries} if len(entries) != len(info.entries) else set())
         total = len(entries)
-        numbering_total = len(info.entries)          # file numbers keep the item's position in the playlist
+        numbering_total = numbering_total or len(info.entries)   # file numbers keep the item's position in the playlist
         progress = playlist_manager.PlaylistProgress(total=total)
         template = str(self.settings.get("playlist_filename_template", "{index} - {title}"))
         if "{index" not in template:

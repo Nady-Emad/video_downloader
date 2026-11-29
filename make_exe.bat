@@ -35,6 +35,8 @@ call ".venv\Scripts\activate.bat" || goto fail
 echo [2/6] Installing build requirements (a few minutes the first time)...
 python -m pip install --upgrade pip >nul
 python -m pip install -r requirements-dev.txt || goto fail
+rem Optional (browser impersonation): a missing wheel for this Python version must not stop the build.
+python -m pip install -r requirements-optional.txt >nul 2>&1 || echo      (optional curl-cffi not installed - continuing without it)
 
 echo [3/6] Building the application with PyInstaller...
 call tools\clean_build.bat

@@ -27,6 +27,7 @@ DEFAULTS: Dict[str, Any] = {
     "max_concurrent": 1,
     "auto_process_queue": True,
     "auto_resume_network": True,
+    "analyze_on_paste": True,               # analyse a link as soon as it is pasted; the Analyze button re-analyses on demand
     "download_connections": 8,          # parallel connections/fragments per download (1-16)
     "request_throttle_ms": 500,         # minimum gap between metadata requests to rate-limited sites (SoundCloud)
     "metadata_workers": 2,              # simultaneous metadata lookups for playlist items (1-8)

@@ -35,13 +35,15 @@ PALETTES = {
                  TEXT=TEXT, MUTED=MUTED, ACCENT=ACCENT, ACCENT_HOVER=ACCENT_HOVER, SUCCESS=SUCCESS, WARNING=WARNING,
                  ERROR=ERROR, DEBUG=DEBUG, INFO=INFO, ALT_ROW="#1e222b", CONSOLE_BG="#0e1015", SELECTION="#2b3a5a",
                  SCROLL="#343a49", SCROLL_HOVER="#434a5d", DANGER_HOVER="#3a2226", PRIMARY_OFF="#2a3a5c",
-                 PRIMARY_OFF_TEXT="#8794b0", PRESSED="#1f232d", SIDEBAR="#0f1117", SIDEBAR_HOVER="#1a1d25"),
+                 PRIMARY_OFF_TEXT="#8794b0", PRESSED="#1f232d", SIDEBAR="#0f1117", SIDEBAR_HOVER="#1a1d25",
+                 GREEN="#27b865", GREEN_HOVER="#2fcf75", CARD="#171a22", CARD_BORDER="#272c38"),
     "light": dict(BG="#f4f6fa", SURFACE="#ffffff", SURFACE_ALT="#eef1f6", SURFACE_HOVER="#e3e8f1", BORDER="#d5dbe6",
                   TEXT="#1c2230", MUTED="#5d6779", ACCENT="#2f6fe4", ACCENT_HOVER="#4a85f0", SUCCESS="#1f9d6b",
                   WARNING="#b8730a", ERROR="#d64545", DEBUG="#7d8799", INFO="#2f6fe4", ALT_ROW="#f7f9fc",
                   CONSOLE_BG="#ffffff", SELECTION="#d6e4ff", SCROLL="#c3cbd9", SCROLL_HOVER="#a9b3c6",
                   DANGER_HOVER="#fdeaea", PRIMARY_OFF="#b9cdf5", PRIMARY_OFF_TEXT="#ffffff", PRESSED="#dde3ee",
-                  SIDEBAR="#ffffff", SIDEBAR_HOVER="#eef1f6"),
+                  SIDEBAR="#ffffff", SIDEBAR_HOVER="#eef1f6",
+                  GREEN="#1fa65a", GREEN_HOVER="#26bd68", CARD="#ffffff", CARD_BORDER="#e1e6ee"),
 }
 
 
@@ -54,6 +56,7 @@ def build_qss(theme: str = "dark") -> str:
     ALT_ROW, CONSOLE_BG, SELECTION, SCROLL, SCROLL_HOVER = p["ALT_ROW"], p["CONSOLE_BG"], p["SELECTION"], p["SCROLL"], p["SCROLL_HOVER"]
     DANGER_HOVER, PRIMARY_OFF, PRIMARY_OFF_TEXT, PRESSED = p["DANGER_HOVER"], p["PRIMARY_OFF"], p["PRIMARY_OFF_TEXT"], p["PRESSED"]
     SIDEBAR, SIDEBAR_HOVER = p["SIDEBAR"], p["SIDEBAR_HOVER"]
+    GREEN, GREEN_HOVER, CARD, CARD_BORDER = p["GREEN"], p["GREEN_HOVER"], p["CARD"], p["CARD_BORDER"]
     return f"""
 * {{ font-family: "Segoe UI", "Inter", "Noto Sans", "Helvetica Neue", Arial, sans-serif; font-size: 13px; }}
 QWidget {{ color: {TEXT}; }}
@@ -193,6 +196,25 @@ QLabel#pill {{ border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weigh
 QLabel#urlHint {{ color: {MUTED}; }}
 QPlainTextEdit#urlEdit {{ font-size: 15px; padding: 10px 12px; border-radius: 10px; }}
 QWizard QLabel {{ background: transparent; }}
+
+/* ---- Downloader page + download queue cards (green primary actions, rounded cards) */
+QPushButton#greenPrimary {{ background-color: {GREEN}; border-color: {GREEN}; color: white; font-weight: 600; padding: 9px 22px; }}
+QPushButton#greenPrimary:hover {{ background-color: {GREEN_HOVER}; border-color: {GREEN_HOVER}; }}
+QPushButton#greenPrimary:disabled {{ background-color: {PRIMARY_OFF}; border-color: {PRIMARY_OFF}; color: {PRIMARY_OFF_TEXT}; }}
+QFrame#queueCard {{ background-color: {CARD}; border: 1px solid {CARD_BORDER}; border-radius: 14px; }}
+QFrame#queueCard:hover {{ border-color: {GREEN}; }}
+QLabel#cardThumb {{ background-color: {SURFACE_ALT}; border-radius: 10px; }}
+QLabel#cardTitle {{ font-size: 14px; font-weight: 600; background: transparent; }}
+QLabel#cardMeta {{ color: {MUTED}; font-size: 12px; background: transparent; }}
+QLabel#cardStatus {{ font-weight: 700; font-size: 12px; background: transparent; }}
+QProgressBar#cardBar {{ border: none; border-radius: 4px; background-color: {SURFACE_ALT}; max-height: 8px; min-height: 8px; }}
+QProgressBar#cardBar::chunk {{ background-color: {GREEN}; border-radius: 4px; }}
+QPushButton#cardButton {{ padding: 5px 12px; border-radius: 8px; min-width: 64px; }}
+QPushButton#cardDanger {{ padding: 5px 12px; border-radius: 8px; color: {ERROR}; min-width: 40px; }}
+QPushButton#cardDanger:hover {{ background-color: {DANGER_HOVER}; }}
+QLabel#chip {{ background-color: {SURFACE_ALT}; border: 1px solid {CARD_BORDER}; border-radius: 11px; padding: 3px 10px; font-weight: 600; }}
+QScrollArea#queueScroll {{ border: none; background: transparent; }}
+QWidget#queueHolder {{ background: transparent; }}
 """
 
 

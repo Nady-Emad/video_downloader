@@ -1,0 +1,3 @@
+# Optional: browser impersonation for TikTok and similar sites. Installed with "pip install -r requirements-optional.txt".
+# A failure here is harmless - the app works without it.
+curl-cffi
