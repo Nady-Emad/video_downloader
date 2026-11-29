@@ -98,3 +98,40 @@ def test_one_click_build_produces_the_installer_too():
     assert "call tools\\build_installer.bat" in make and "installer\\VideoDownloader_Setup.exe" in make
     assert "ISCC" in inst and "winget install --id JRSoftware.InnoSetup" in inst
     assert "was not produced" in inst and "exit /b 1" in inst
+
+
+def test_build_scripts_clean_robustly_and_avoid_pyinstaller_clean_flag():
+    """WinError 32 on build\\...\\xref-VideoDownloader.html: PyInstaller's own --clean could not delete a file that
+    Defender/Explorer held. The scripts clean with retries and build into a fresh work folder instead."""
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent
+    for name in ("make_exe.bat", "build_windows.bat"):
+        text = (root / name).read_text(encoding="utf-8")
+        assert "tools\\clean_build.bat" in text and "--workpath" in text and "--clean" not in text
+    clean = (root / "tools" / "clean_build.bat").read_text(encoding="utf-8")
+    assert "taskkill" in clean and "timeout" in clean and "GEQ" in clean
+
+
+def test_main_has_no_function_level_logging_import_shadowing():
+    """Regression: a local `import logging` in main() made line 33 raise UnboundLocalError."""
+    import ast, pathlib
+    tree = ast.parse((pathlib.Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8"))
+    for fn in [n for n in tree.body if isinstance(n, ast.FunctionDef)]:
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Import) and any(a.name == "logging" for a in node.names):
+                raise AssertionError(f"function {fn.name} re-imports logging")
+
+
+def test_reanalysis_state_is_reset_after_queueing():
+    """Regression: pasting the same link again after a download must be analysed again."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parents[1] / "gui" / "main_window.py").read_text(encoding="utf-8")
+    assert "def _reset_analysis" in src and src.count("self._reset_analysis()") >= 2
+    assert "_analysis_in_flight" in src and "def _analyze_now" in src
+
+
+def test_window_returns_to_ready_state_after_downloads_finish():
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parents[1] / "gui" / "main_window.py").read_text(encoding="utf-8")
+    assert "def _back_to_ready_state" in src and "QTimer.singleShot(1500, self._back_to_ready_state)" in src
+    assert "def _after_queued" in src and "_playlist_is_downloading" in src

@@ -49,6 +49,14 @@ class SettingsPage(QWidget):
         self.bitrate_combo = QComboBox()
         for label, kbps in qm.AUDIO_QUALITY_CHOICES:
             self.bitrate_combo.addItem(label, kbps)
+        self.throttle = QSpinBox()
+        self.throttle.setRange(0, 10000)
+        self.throttle.setSuffix(" ms")
+        self.throttle.setToolTip("Minimum gap between metadata requests to rate-limited sites such as SoundCloud "
+                                 "(about 600 requests per 10 minutes are allowed). Raise it if you see HTTP 429.")
+        self.meta_workers = QSpinBox()
+        self.meta_workers.setRange(1, 8)
+        self.meta_workers.setToolTip("How many playlist items are looked up at the same time. Lower is gentler.")
         self.connections = QSpinBox()
         self.connections.setRange(1, 16)
         self.connections.setToolTip("Parallel fragments / range requests per download. Higher is faster until "
@@ -126,6 +134,8 @@ class SettingsPage(QWidget):
         speed = QGroupBox(tr("Speed and scheduling"))
         sp_form = QFormLayout(speed)
         sp_form.addRow(tr("Download connections"), self.connections)
+        sp_form.addRow(tr("Request throttle (SoundCloud)"), self.throttle)
+        sp_form.addRow(tr("Playlist lookups at once"), self.meta_workers)
         sp_form.addRow("", self.aria2c_check)
         sp_form.addRow(tr("Speed limit"), self.speed_limit)
         sp_form.addRow("", self.schedule_check)
@@ -292,6 +302,8 @@ class SettingsPage(QWidget):
         self.concurrent.setValue(int(s.get("max_concurrent")))
         self.auto_queue.setChecked(bool(s.get("auto_process_queue")))
         self.connections.setValue(int(s.get("download_connections")))
+        self.throttle.setValue(int(s.get("request_throttle_ms")))
+        self.meta_workers.setValue(int(s.get("metadata_workers")))
         self.aria2c_check.setChecked(bool(s.get("use_aria2c")))
         self._select(self.codec_combo, s.get("preferred_codec"))
         self.compat_check.setChecked(bool(s.get("compat_mode")))
@@ -337,6 +349,8 @@ class SettingsPage(QWidget):
             "auto_process_queue": self.auto_queue.isChecked(),
             "log_level": self.log_level.currentData(),
             "download_connections": self.connections.value(),
+            "request_throttle_ms": self.throttle.value(),
+            "metadata_workers": self.meta_workers.value(),
             "use_aria2c": self.aria2c_check.isChecked(),
             "preferred_codec": self.codec_combo.currentData(),
             "compat_mode": self.compat_check.isChecked(),

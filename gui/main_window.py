@@ -19,7 +19,7 @@ from core import quality_manager as qm
 from core.download_history import DownloadHistory
 from core.download_manager import DownloadManager
 from core.download_queue import TaskStatus
-from core.download_worker import InfoWorker, QuickPreviewWorker
+from core.download_worker import EntryResolveWorker, InfoWorker, QuickPreviewWorker
 from core.platform_detector import detect_platform
 from engines.base_engine import MediaInfo, ProgressInfo
 import app_info
@@ -73,7 +73,10 @@ class MainWindow(QMainWindow):
         self.manager = manager
         self._info: Optional[MediaInfo] = None
         self._info_workers: list = []
+        self._resolve_worker = None
         self._analysis_url = ""
+        self._finished_ok = False
+        self._queued_urls: set = set()      # links sent to the queue whose result is still on screen
         self._quick_thumbnail = ""
         self._current_task: Optional[str] = None
         self._info_platform = ""
@@ -237,6 +240,7 @@ class MainWindow(QMainWindow):
         self.progress_panel.cancel_requested.connect(self._cancel_download)
         self.thumbs.ready.connect(self._on_thumbnail_ready)
         self.thumbs.ready.connect(lambda _u: self.playlist_panel.refresh_icons())
+        self.playlist_panel.retry_requested.connect(self._retry_unresolved)
         self.manager.thumbnail_changed.connect(self._on_task_thumbnail)
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._start_download)
         QShortcut(QKeySequence("Ctrl+L"), self, activated=self.url_edit.setFocus)
@@ -275,6 +279,7 @@ class MainWindow(QMainWindow):
         m.engine_changed.connect(self._on_engine_changed)
         m.task_updated.connect(self._on_task_updated)
         m.task_finished.connect(self._on_task_finished)
+        m.all_idle.connect(self._schedule_ready_state)
         m.task_updated.connect(lambda _id: self._update_cancel_button())
         m.queue_changed.connect(self._update_status_bar)
         m.queue_changed.connect(self._update_cancel_button)
@@ -359,11 +364,44 @@ class MainWindow(QMainWindow):
     def _stop_analysis_timer(self) -> None:
         self._elapsed_timer.stop()
 
+    def _analysis_in_flight(self, url: str) -> bool:
+        return any(getattr(w, "url", None) == url and w.isRunning() and isinstance(w, InfoWorker)
+                   for w in self._info_workers)
+
+    def _playlist_is_downloading(self) -> bool:
+        return bool(self._info is not None and self._info.is_playlist and self._queued_urls
+                    and self.manager.active_count > 0)
+
+    def _reset_analysis(self) -> None:
+        """Forget the analysed link (called after a download is queued) so pasting the same link again re-analyses it."""
+        self._analyze_timer.stop()
+        self._stop_resolver()
+        self._stop_analysis_timer()
+        self._analysis_url = ""
+        self._info = None
+        self._last_clipboard = ""
+        self.info_panel.clear()
+        self.preview_card.clear()
+        self.playlist_panel.clear()
+        self.quality_panel.apply_formats(None)
+
     def _analyze(self) -> None:
+        try:
+            self._analyze_now()
+        except Exception:
+            self._analysis_url = ""          # never stay stuck on a link whose analysis crashed
+            self._info = None
+            raise
+
+    def _analyze_now(self) -> None:
         urls = self._urls()
         url = urls[0] if urls else ""
-        if url == self._analysis_url:
+        if url and url == self._analysis_url and (self._info is not None or self._analysis_in_flight(url)):
+            return                          # same link, already shown or still being analysed
+        if not url and self._playlist_is_downloading():
+            self._analysis_url = ""         # the field was cleared after Start: keep the item list and its progress
             return
+        self._stop_resolver()
         self._analysis_url = url            # results for any other URL that arrive later are ignored
         self._info = None
         self._elapsed_timer.stop()
@@ -435,6 +473,7 @@ class MainWindow(QMainWindow):
             self.quality_panel.apply_formats(None)
             self.preview_card.show_playlist_details(available, len(info.entries))
             self.playlist_panel.set_entries(info.entries)
+            self._start_resolver(url, info)
             self.console.append_message("INFO", f"Playlist found: {info.title} ({len(info.entries)} items).")
         else:
             self.info_panel.setVisible(True)
@@ -453,6 +492,71 @@ class MainWindow(QMainWindow):
         self.preview_card.title.setText("Could not analyze this URL")
         self.quality_panel.apply_formats(None)
         self.console.append_message("ERROR", f"Analysis failed: {message}")
+
+    # ---- playlist stage B: metadata of items is resolved in the background, a few at a time
+    def _stop_resolver(self) -> None:
+        worker = self._resolve_worker
+        if worker is not None:
+            worker.stop()
+            try:
+                worker.entry_updated.disconnect()
+                worker.progress.disconnect()
+                worker.summary.disconnect()
+            except TypeError:
+                pass
+        self._resolve_worker = None
+
+    def _start_resolver(self, url: str, info: MediaInfo, indexes=None) -> None:
+        self._stop_resolver()
+        total = len(info.entries)
+        pending = [e for e in info.entries if e.needs_metadata and (not indexes or e.index in indexes)]
+        if not pending:
+            self.playlist_panel.set_progress_text(f"Retrieved playlist: {total} tracks")
+            return
+        self.playlist_panel.set_progress_text(f"Resolving metadata: 0 / {len(pending)} tracks")
+        for entry in pending:
+            entry.status, entry.error = "loading", ""
+            self.playlist_panel.update_entry(entry)
+        worker = EntryResolveWorker(
+            url, info, cookie_manager.from_settings(self.settings),
+            workers=int(self.settings.get("metadata_workers")),
+            min_interval_ms=int(self.settings.get("request_throttle_ms")), indexes=indexes, parent=self)
+        worker.entry_updated.connect(self._on_entry_updated)
+        worker.progress.connect(self._on_resolve_progress)
+        worker.summary.connect(self._on_resolve_summary)
+        worker.log_message.connect(self.console.append_message)
+        worker.finished.connect(self._on_worker_finished)
+        self._info_workers.append(worker)
+        self._resolve_worker = worker
+        worker.start()
+
+    def _on_entry_updated(self, url: str, entry: object) -> None:
+        if url == self._analysis_url:
+            self.playlist_panel.update_entry(entry)
+
+    def _on_resolve_progress(self, url: str, done: int, total: int) -> None:
+        if url == self._analysis_url:
+            self.playlist_panel.set_progress_text(f"Resolving metadata: {done} / {total} tracks")
+
+    def _on_resolve_summary(self, url: str, counts: object) -> None:
+        if url != self._analysis_url or self._info is None or not isinstance(counts, dict):
+            return
+        total = len(self._info.entries)
+        unresolved = int(counts.get("unresolved", 0))
+        text = f"Retrieved playlist: {total} tracks"
+        if counts.get("unavailable"):
+            text += f"  ·  {counts['unavailable']} unavailable"
+        if unresolved > 0:
+            text += f"  ·  {unresolved} could not be loaded yet (press Retry unresolved)"
+        self.playlist_panel.set_progress_text(text)
+        self.console.append_message("INFO", text)
+
+    def _retry_unresolved(self) -> None:
+        if self._info is None or not self._info.is_playlist:
+            return
+        indexes = self.playlist_panel.unresolved_indexes()
+        if indexes:
+            self._start_resolver(self._analysis_url, self._info, indexes)
 
     def _on_worker_finished(self) -> None:
         worker = self.sender()
@@ -517,18 +621,54 @@ class MainWindow(QMainWindow):
                 added += 1
         return added
 
+    def _after_queued(self) -> None:
+        """The field is emptied for the next link; a playlist's item list stays until its download ends."""
+        self._queued_urls.update(self._urls())
+        if self._info is not None and self._info.is_playlist:
+            self._analysis_url = ""
+            self._analyze_timer.stop()
+            self.url_edit.blockSignals(True)
+            self.url_edit.clear()
+            self.url_edit.blockSignals(False)
+            self._previous_length = 0
+        else:
+            self.url_edit.clear()
+            self._reset_analysis()
+
+    def _schedule_ready_state(self) -> None:
+        """Once nothing is running or waiting, and the last result was a success, return to the analyse page."""
+        if self._finished_ok and self.manager.active_count == 0 and self.manager.queue.next_pending() is None:
+            QTimer.singleShot(1500, self._back_to_ready_state)
+
+    def _back_to_ready_state(self) -> None:
+        """All downloads finished: drop the finished link's analysis and return to the empty analyse page."""
+        if self.manager.active_count > 0 or self.manager.queue.next_pending() is not None:
+            return                           # something new started meanwhile
+        self._finished_ok = False
+        shown = self._analysis_url
+        if shown and shown not in self._queued_urls:
+            return                           # the user already pasted a different link: leave it alone
+        if shown:                            # the finished link is still in the field
+            self.url_edit.blockSignals(True)
+            self.url_edit.clear()
+            self.url_edit.blockSignals(False)
+        self._queued_urls.clear()
+        self._reset_analysis()
+        self.tabs.setCurrentIndex(self.DOWNLOADER)
+        self.statusBar().showMessage(tr("Download finished - paste a new link"), 6000)
+
     def _start_download(self) -> None:
         added = self._queue_urls(priority=10)
         if added:
             self.manager.start_queue()
             self.progress_panel.reset()
-            self.url_edit.clear()
+            self._after_queued()
         elif self.manager.queue.next_pending() is not None:
             self.manager.start_queue()
 
     def _add_to_queue(self) -> None:
         if self._queue_urls(priority=0):
-            self.url_edit.clear()
+            self._after_queued()
             self.tabs.setCurrentIndex(self.QUEUE)
 
     def _active_id(self) -> Optional[str]:
@@ -598,6 +738,9 @@ class MainWindow(QMainWindow):
             self.progress_panel.stage_label.setText(status)
         if self.manager.active_count == 0:
             self.progress_panel.hide_playlist()
+            if status in (TaskStatus.COMPLETED, TaskStatus.CANCELLED):
+                self._finished_ok = True
+            self._schedule_ready_state()
         self._update_cancel_button()
 
     def _update_cancel_button(self) -> None:

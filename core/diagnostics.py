@@ -18,7 +18,7 @@ CATEGORIES = {
     network.MISSING_DEP: "Missing dependency", network.FFMPEG: "FFmpeg",
     network.AUTH: "Authentication", network.NETWORK: "Network", network.TIMEOUT: "Network",
     network.DNS: "Network", network.DISK: "Storage", network.PERMISSION: "Storage / permissions",
-    network.FILE_LOCKED: "Storage / permissions", network.EXTRACTOR: "Site changed (update engines)", network.CORRUPTED: "Media validation",
+    network.FILE_LOCKED: "Storage / permissions", network.EXTRACTOR: "Site changed (update engines)", network.RATE_LIMIT: "Rate limited (HTTP 429)", network.SSL_CERT: "Security certificate", network.CORRUPTED: "Media validation",
     network.PRIVATE: "Source (private)", network.DELETED: "Source (unavailable)",
     network.RESTRICTED: "Source (restricted)", network.INVALID_URL: "Invalid link",
 }

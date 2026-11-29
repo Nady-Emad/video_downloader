@@ -262,9 +262,32 @@ class FfmpegManager:
                 info.audio_codec = str(stream.get("codec_name", ""))
         return info
 
+    def validate_audio_file(self, path: Path, expected_duration: Optional[float] = None) -> ValidationResult:
+        """An audio download (MP3, M4A, Opus, WAV, FLAC...) must have a readable audio stream and a duration.
+        It does NOT need a video stream."""
+        return self._validate(path, expect_video=False, expected_duration=expected_duration)
+
+    def validate_video_file(self, path: Path, expected_duration: Optional[float] = None,
+                            expect_audio: bool = True) -> ValidationResult:
+        """A video download must contain a real video stream (audio-only 'videos' are rejected)."""
+        return self._validate(path, expect_video=True, expect_audio=expect_audio, expected_duration=expected_duration)
+
+    def validate_media_file(self, path: Path, kind: str = "auto", expected_duration: Optional[float] = None) -> ValidationResult:
+        """kind: 'audio', 'video' or 'auto' (audio file extensions -> audio rules, anything else -> video rules)."""
+        if kind == "auto":
+            kind = "audio" if Path(path).suffix.lower() in _AUDIO_ONLY_EXT else "video"
+        if kind == "audio":
+            return self.validate_audio_file(path, expected_duration)
+        return self.validate_video_file(path, expected_duration)
+
     def validate_output(self, path: Path, expect_video: bool, expect_audio: bool = True) -> ValidationResult:
-        """Validate a finished download. A video download that has no video stream (audio only)
-        is NEVER accepted, whichever engine produced it."""
+        """Validate a finished download according to the expected output type."""
+        return self._validate(path, expect_video, expect_audio)
+
+    def _validate(self, path: Path, expect_video: bool, expect_audio: bool = True,
+                  expected_duration: Optional[float] = None) -> ValidationResult:
+        """A video download that has no video stream (audio only) is NEVER accepted, whichever engine produced it.
+        An audio download is accepted when it has an audio stream."""
         path = Path(path)
         if not path.is_file():
             return ValidationResult(False, "The output file does not exist.")
@@ -293,6 +316,9 @@ class FfmpegManager:
                 return ValidationResult(False, "The downloaded file contains no audio stream.", streams)
         if streams.duration <= 0:
             return ValidationResult(False, "The file has an invalid duration.", streams)
+        if expected_duration and expected_duration > 0 and streams.duration < expected_duration * 0.5:
+            warnings.append(f"The file is much shorter ({streams.duration:.0f}s) than the {expected_duration:.0f}s "
+                            "the site reported (preview or truncated download?).")
         return ValidationResult(True, "Verified: " + streams.describe(), streams, warnings)
 
     @staticmethod

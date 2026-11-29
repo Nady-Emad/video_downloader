@@ -23,6 +23,7 @@ RESUME_KEEP_DAYS = 7          # partial downloads kept for resuming are removed 
 _ATTEMPT_NAME = re.compile(r"[0-9a-f]{32}(-\d+)?")
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_INVISIBLE = re.compile('[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]')   # bidi marks pasted from Arabic/Hebrew titles
 _PARTIAL = (".part", ".ytdl", ".temp", ".tmp", ".partial", ".download")
 MEDIA_SUFFIXES = {".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus", ".ogg", ".aac", ".wav", ".flac",
                   ".mov", ".avi", ".flv", ".m4v", ".ts", ".3gp", ".weba", ".jpg", ".jpeg", ".png", ".gif", ".webp"}
@@ -36,6 +37,7 @@ class FileError(Exception):
 def sanitize_filename(name: str, max_length: int = 150, fallback: str = "untitled") -> str:
     """Make `name` a safe single path component on Windows, Linux and macOS."""
     text = unicodedata.normalize("NFC", str(name or ""))
+    text = _INVISIBLE.sub("", text)        # invisible direction marks would end up in the file name
     text = _ILLEGAL.sub("_", text)
     text = re.sub(r"\s+", " ", text).strip()
     text = text.replace("..", ".")          # no traversal sequences

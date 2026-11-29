@@ -3,6 +3,10 @@ REM Copies this project to C:\vd\video_downloader (plain ASCII path: Arabic lett
 REM break batch files, PyInstaller and Inno Setup), builds BOTH the app and the installer there, and keeps the
 REM complete output in C:\vd\build_log.txt. Double-click this file and wait for the final message.
 setlocal
+chcp 65001 >nul
+set PYTHONUTF8=1
+set PYTHONIOENCODING=utf-8
+set VDL_CLEAN_COPY=1
 set "TARGET=C:\vd\video_downloader"
 if not exist "C:\vd" mkdir "C:\vd"
 robocopy "%~dp0." "%TARGET%" /E /XD .venv dist build installer\Output __pycache__ .pytest_cache /XF *.pyc /NFL /NDL /NJH /NJS >nul

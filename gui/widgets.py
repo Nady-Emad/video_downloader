@@ -418,6 +418,7 @@ class PlaylistPanel(QGroupBox):
     """Checkable list of playlist items with thumbnails; the checked items are the ones downloaded."""
 
     selection_changed = pyqtSignal()
+    retry_requested = pyqtSignal()
     _URL_ROLE = Qt.ItemDataRole.UserRole + 1
     _BADGED_ROLE = Qt.ItemDataRole.UserRole + 2
 
@@ -439,14 +440,23 @@ class PlaylistPanel(QGroupBox):
         self.none_button = QPushButton(tr("Select none"))
         self.count_label = QLabel("")
         self.count_label.setObjectName("muted")
+        self.retry_button = QPushButton(tr("Retry unresolved"))
+        self.retry_button.setVisible(False)
+        self.progress_label = QLabel("")
+        self.progress_label.setObjectName("muted")
+        self.progress_label.setVisible(False)
+        self._entries: dict = {}
         row = QHBoxLayout()
         row.addWidget(self.all_button)
         row.addWidget(self.none_button)
+        row.addWidget(self.retry_button)
         row.addStretch(1)
         row.addWidget(self.count_label)
         layout = QVBoxLayout(self)
         layout.addLayout(row)
+        layout.addWidget(self.progress_label)
         layout.addWidget(self.list, 1)
+        self.retry_button.clicked.connect(self.retry_requested.emit)
         self.all_button.clicked.connect(lambda: self._set_all(True))
         self.none_button.clicked.connect(lambda: self._set_all(False))
         self.list.itemChanged.connect(self._on_item_changed)
@@ -454,32 +464,51 @@ class PlaylistPanel(QGroupBox):
         self.list.itemClicked.connect(self._toggle_on_row_click)
         self.setVisible(False)
 
+    _STATUS_TEXT = {"loading": "Loading...", "deleted": "Deleted", "private": "Private",
+                    "unavailable": "Unavailable", "rate_limited": "Rate limited - press Retry unresolved",
+                    "failed": "Could not load - press Retry unresolved"}
+
+    def _text_for(self, entry) -> str:
+        """Row text. A missing title is shown as an explicit status, never as a made-up 'Video N' name."""
+        extra = []
+        if entry.size:
+            extra.append("~" + format_bytes(entry.size))
+        status = getattr(entry, "status", "ok")
+        if entry.title:
+            title = f"\u2068{entry.title}\u2069"
+            note = f"   ({tr(self._STATUS_TEXT[status])})" if status in self._STATUS_TEXT and status != "loading" else ""
+        else:
+            title = f"({tr(self._STATUS_TEXT.get(status, 'Unavailable'))})"
+            note = ""
+        # \u2068..\u2069 isolates the title so Arabic/Hebrew titles do not reorder the index number
+        return f"{entry.index:03d}   {title}{note}" + (f"   [{'  ·  '.join(extra)}]" if extra else "")
+
+    @staticmethod
+    def _selectable(entry) -> bool:
+        return bool(entry.available and entry.url) and getattr(entry, "status", "ok") not in (
+            "deleted", "private", "unavailable")
+
     def set_entries(self, entries) -> None:
         self.list.blockSignals(True)
         self.list.clear()
         self._sizes.clear()
         self._titles.clear()
         self._durations.clear()
+        self._entries = {e.index: e for e in entries}
         self._total = len(entries)
         urls = []
         for entry in entries:
-            # \u2068..\u2069 isolates the title so Arabic/Hebrew titles do not reorder the index number
-            extra = []
             self._durations[entry.index] = format_duration(entry.duration) if entry.duration else ""
-            if entry.size:
-                extra.append("~" + format_bytes(entry.size))
             self._sizes[entry.index] = int(entry.size or 0)
-            self._titles[entry.index] = (f"{entry.index:03d}   \u2068{entry.title}\u2069"
-                                        + (f"   [{'  ·  '.join(extra)}]" if extra else ""))
+            self._titles[entry.index] = self._text_for(entry)
             item = QListWidgetItem(self._titles[entry.index])
             item.setSizeHint(QSize(0, 64))
-            item.setToolTip(entry.title)
-            if entry.available and entry.url:
+            item.setToolTip(entry.error or entry.title or "")
+            if self._selectable(entry):
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Checked)
             else:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-                item.setText(item.text() + "  (unavailable)")
             item.setData(Qt.ItemDataRole.UserRole, entry.index)
             item.setData(self._URL_ROLE, entry.thumbnail or "")
             self.list.addItem(item)
@@ -489,10 +518,50 @@ class PlaylistPanel(QGroupBox):
         self.thumbs.prefetch(urls)                  # all thumbnails load in parallel in the background
         self.refresh_icons()
         self._update_count()
+        self._update_retry()
         self.setVisible(bool(entries))
+
+    def update_entry(self, entry) -> None:
+        """Stage B result for one item: title, thumbnail, duration or an explicit unavailable status.
+        The checkbox is left alone (metadata status and selection are separate) unless the item cannot be downloaded."""
+        self._entries[entry.index] = entry
+        for row in range(self.list.count()):
+            item = self.list.item(row)
+            if int(item.data(Qt.ItemDataRole.UserRole)) != entry.index:
+                continue
+            self._durations[entry.index] = format_duration(entry.duration) if entry.duration else ""
+            self._sizes[entry.index] = int(entry.size or 0)
+            self._titles[entry.index] = self._text_for(entry)
+            item.setText(self._titles[entry.index])
+            item.setToolTip(entry.error or entry.title or "")
+            if not self._selectable(entry):
+                if item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                    item.setCheckState(Qt.CheckState.Unchecked)
+                item.setFlags(item.flags() & ~(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled))
+            if entry.thumbnail and item.data(self._URL_ROLE) != entry.thumbnail:
+                item.setData(self._URL_ROLE, entry.thumbnail)
+                item.setData(self._BADGED_ROLE, False)
+                self.thumbs.prefetch([entry.thumbnail])
+            break
+        self.refresh_icons()
+        self._update_count()
+        self._update_retry()
+
+    def set_progress_text(self, text: str) -> None:
+        self.progress_label.setText(text)
+        self.progress_label.setVisible(bool(text))
+
+    def unresolved_indexes(self) -> list:
+        return [e.index for e in self._entries.values() if getattr(e, "retryable", False)]
+
+    def _update_retry(self) -> None:
+        self.retry_button.setVisible(bool(self.unresolved_indexes()))
 
     def clear(self) -> None:
         self.list.clear()
+        self._entries = {}
+        self.set_progress_text("")
+        self.retry_button.setVisible(False)
         self._total = 0
         self._sizes.clear()
         self._titles.clear()
@@ -502,7 +571,7 @@ class PlaylistPanel(QGroupBox):
     def set_item_status(self, index: int, status: str) -> None:
         """Shows what is happening to one playlist item (Downloading, Done, Failed, Skipped ...)."""
         marks = {"Downloading": "⏬", "Done": "✔", "Failed": "✖", "Interrupted": "⏸",
-                 "Skipped (already downloaded)": "✔", "Unavailable": "—"}
+                 "Skipped (already downloaded)": "✔", "Unavailable": "—", "Rate limited": "⏳"}
         for row in range(self.list.count()):
             item = self.list.item(row)
             if int(item.data(Qt.ItemDataRole.UserRole)) == index:
@@ -558,6 +627,9 @@ class PlaylistPanel(QGroupBox):
         picked = self.selected_indices()
         known = sum(self._sizes.get(i, 0) for i in picked)
         text = f"{len(picked)} of {self._total} selected"
+        gone = sum(1 for e in self._entries.values() if not self._selectable(e))
+        if gone:
+            text += f"  ·  {gone} unavailable"
         if known:
             text += f"  ·  ~{format_bytes(known)}"
         self.count_label.setText(text)

@@ -17,7 +17,7 @@ from utils.network import classify_error
 from utils.system_info import module_available, module_command
 
 # Platforms gallery-dl has extractors for among those this application detects.
-SUPPORTED_PLATFORMS = {TWITTER, INSTAGRAM, TIKTOK, FACEBOOK, SOUNDCLOUD}
+SUPPORTED_PLATFORMS = {TWITTER, INSTAGRAM, TIKTOK, FACEBOOK}      # SoundCloud: yt-dlp only
 _AUDIO_SUFFIXES = {".mp3", ".m4a", ".opus", ".ogg", ".aac", ".wav", ".flac"}
 _VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv", ".ts", ".3gp"}
 
@@ -43,6 +43,8 @@ class GalleryDlEngine(BaseEngine):
     def supports(self, platform: str, quality: QualitySpec, cookies: Any) -> Tuple[bool, str]:
         if platform == YOUTUBE:
             return False, "gallery-dl is not used for YouTube"
+        if platform == SOUNDCLOUD:
+            return False, "SoundCloud is handled by yt-dlp only (gallery-dl cannot read its tracks)"
         if platform not in SUPPORTED_PLATFORMS and platform != OTHER:
             return False, f"gallery-dl has no extractor for {platform}"
         if quality.is_audio and platform != SOUNDCLOUD:

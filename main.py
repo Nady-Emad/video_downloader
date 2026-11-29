@@ -17,6 +17,9 @@ def _run_embedded_module() -> None:
     runpy.run_module(module, run_name="__main__", alter_sys=True)
 
 
+import logging
+
+
 def main() -> int:
     from utils import system_info
     from utils.logger import install_crash_logging, setup_logging
@@ -25,10 +28,12 @@ def main() -> int:
     settings = Settings()
     setup_logging(system_info.log_path(), str(settings.get("log_level")))   # %APPDATA%\Video Downloader\logs
     install_crash_logging()
+    from utils import certs
+    for name, value in certs.configure().items():
+        logging.getLogger("vdl").debug("Certificates: %s = %s", name, value)
     try:
         return _run(settings)
     except Exception:
-        import logging
         logging.getLogger("vdl").exception("Fatal error while starting the application")
         try:
             from PyQt6.QtWidgets import QApplication, QMessageBox

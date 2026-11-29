@@ -26,9 +26,11 @@ CORRUPTED = "corrupted"
 CANCELLED = "cancelled"
 FILE_LOCKED = "file_locked"
 EXTRACTOR = "extractor_outdated"
+RATE_LIMIT = "rate_limit"
+SSL_CERT = "ssl_certificate"
 UNKNOWN = "unknown"
 
-TRANSIENT_KINDS = {NETWORK, TIMEOUT, DNS, FILE_LOCKED}
+TRANSIENT_KINDS = {NETWORK, TIMEOUT, DNS, FILE_LOCKED, RATE_LIMIT}
 # After these kinds no other engine can succeed, so the fallback chain stops.
 STOP_CHAIN_KINDS = {INVALID_URL, PRIVATE, DELETED, DISK, PERMISSION, CANCELLED}
 
@@ -37,6 +39,7 @@ STOP_CHAIN_KINDS = {INVALID_URL, PRIVATE, DELETED, DISK, PERMISSION, CANCELLED}
 class ErrorInfo:
     kind: str
     message: str  # readable text for the GUI
+    retry_after: Optional[float] = None   # seconds the server asked us to wait (HTTP 429 Retry-After)
 
     @property
     def transient(self) -> bool:
@@ -49,6 +52,9 @@ class ErrorInfo:
 
 _OUTDATED = ("The site changed and this engine cannot read it yet. Update the download engines "
              "(Diagnostics > Dependencies > Update download engines); other engines are tried meanwhile.")
+
+_SSL = ("The secure connection could not be verified (SSL certificate problem). Check the PC date/time and "
+        "antivirus HTTPS scanning, or update the download engines. Certificate checking is never turned off.")
 
 # (substring, kind, readable message). First match wins; order matters.
 _PATTERNS = [
@@ -91,7 +97,12 @@ _PATTERNS = [
     ("network is unreachable", NETWORK, "The network is unreachable."),
     ("remote end closed", NETWORK, "The server closed the connection."),
     ("incomplete read", NETWORK, "The download was interrupted."),
-    ("http error 429", NETWORK, "Too many requests (HTTP 429). Retrying later may help."),
+    ("http error 429", RATE_LIMIT, "The site is rate limiting requests (HTTP 429). Waiting before retrying."),
+    ("too many requests", RATE_LIMIT, "The site is rate limiting requests (HTTP 429). Waiting before retrying."),
+    ("certificate verify failed", SSL_CERT, _SSL),
+    ("unable to get local issuer certificate", SSL_CERT, _SSL),
+    ("curl: (60)", SSL_CERT, _SSL),
+    ("ssl certificate", SSL_CERT, _SSL),
     ("http error 5", NETWORK, "The server reported an error. Retrying may help."),
     ("http error 403", RESTRICTED, "Access denied by the server (HTTP 403)."),
     ("http error 404", DELETED, "The content was not found (HTTP 404)."),
@@ -113,6 +124,9 @@ def classify_error(error: object) -> ErrorInfo:
     if isinstance(error, MissingDependencyError):
         return ErrorInfo(MISSING_DEP, str(error))
     if isinstance(error, EngineError) and error.kind:
+        if error.kind == RATE_LIMIT:
+            from utils.rate_limiter import retry_after_from_exception
+            return ErrorInfo(error.kind, str(error), retry_after_from_exception(error))
         return ErrorInfo(error.kind, str(error))
     if isinstance(error, PermissionError):
         return ErrorInfo(PERMISSION, "Permission denied when writing files.")
@@ -129,6 +143,9 @@ def classify_error(error: object) -> ErrorInfo:
     lowered = text.lower()
     for needle, kind, message in _PATTERNS:
         if needle in lowered:
+            if kind == RATE_LIMIT and isinstance(error, BaseException):
+                from utils.rate_limiter import retry_after_from_exception
+                return ErrorInfo(kind, message, retry_after_from_exception(error))
             return ErrorInfo(kind, message)
     short = text.strip().splitlines()[0] if text.strip() else error.__class__.__name__
     return ErrorInfo(UNKNOWN, short[:300])

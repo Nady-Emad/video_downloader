@@ -15,7 +15,7 @@ from engines.base_engine import (
 from utils.network import classify_error
 from utils.system_info import module_available, module_command
 
-SUPPORTED_PLATFORMS = {YOUTUBE, VIMEO, TWITTER, INSTAGRAM, TIKTOK, SOUNDCLOUD, FACEBOOK}
+SUPPORTED_PLATFORMS = {YOUTUBE, VIMEO, TWITTER, INSTAGRAM, TIKTOK, FACEBOOK}      # SoundCloud: yt-dlp only
 _PERCENT = re.compile(r"(\d{1,3}(?:\.\d+)?)%")
 
 
@@ -26,6 +26,8 @@ class YouGetEngine(BaseEngine):
         return module_available("you_get")
 
     def supports(self, platform: str, quality: QualitySpec, cookies: Any) -> Tuple[bool, str]:
+        if platform == SOUNDCLOUD:
+            return False, "SoundCloud is handled by yt-dlp only"
         if platform not in SUPPORTED_PLATFORMS and platform != OTHER:
             return False, f"you-get does not support {platform}"
         if quality.is_audio and platform != SOUNDCLOUD:

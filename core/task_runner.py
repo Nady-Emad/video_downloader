@@ -21,6 +21,7 @@ from engines.base_engine import (
 )
 from utils import file_manager
 from utils.logger import get_logger
+from utils import network
 from utils.network import classify_error
 from utils.validators import validate_url
 
@@ -63,6 +64,21 @@ class TaskRunner:
             rate_limit_kbps=int(settings.get("speed_limit_kbps", 0)),
             retry_delay=float(settings.get("retry_delay", 3)), conflict_policy=str(settings.get("conflict_policy", "rename")),
         )
+
+    @staticmethod
+    def _finished_by_prefix(folder: Path, template: str, entry: Any, total: int, playlist: str) -> bool:
+        """Folders downloaded before the progress file existed: a finished track is recognised by its number prefix."""
+        marker = "TITLEMARK"
+        rendered = file_manager.render_filename(template, title=marker, index=entry.index, total=total,
+                                                media_id=entry.id, playlist=playlist)
+        prefix = rendered.split(marker)[0] if marker in rendered else ""
+        if not prefix.strip():
+            return False
+        try:
+            return any(c.is_file() and c.name.startswith(prefix) and c.suffix.lower() in file_manager.MEDIA_SUFFIXES
+                       and c.stat().st_size > 0 for c in Path(folder).iterdir())
+        except OSError:
+            return False
 
     def _keep_partials(self) -> bool:
         return bool(self.settings.get("preserve_partials", True))
@@ -206,52 +222,79 @@ class TaskRunner:
         self.cb.log("INFO", f"Playlist detected: {info.title or 'Untitled'} ({picked}). Folder: {folder.name}")
         self.cb.playlist(0, total, 0)
 
-        for entry in entries:
+        for position, entry in enumerate(entries, 1):
             self.cancel.raise_if_cancelled()
+            where = f"{position}/{total} (#{entry.index} in the playlist)"
             if not entry.available or not entry.url:
                 progress.skipped += 1
                 self.cb.item(entry.index, "Unavailable")
-                self.cb.log("WARNING", f"Item {entry.index}/{total} is unavailable and was skipped: {entry.title}")
+                self.cb.log("WARNING", f"Item {where} is unavailable and was skipped: "
+                                       f"{entry.title or entry.error or 'no title'}")
                 self.cb.playlist(progress.done, total, progress.failed + progress.skipped)
                 continue
-            stem = file_manager.render_filename(
-                template, title=entry.title, index=entry.index, total=numbering_total, media_id=entry.id,
-                playlist=info.title,
-            )
-            if playlist_manager.already_downloaded(folder, stem):
+            def stem_for(title: str, _entry=entry) -> str:
+                # A track whose title is not known yet is named from the title the download itself reports.
+                return file_manager.render_filename(
+                    template, title=_entry.title or title or f"Track {_entry.index:03d}", index=_entry.index,
+                    total=numbering_total, media_id=_entry.id, playlist=info.title)
+
+            stem = stem_for(entry.title)
+            item_key = entry.id or entry.url
+            done_file = playlist_manager.finished_file(folder, item_key)
+            if (done_file is not None or (entry.title and playlist_manager.already_downloaded(folder, stem))
+                    or self._finished_by_prefix(folder, template, entry, numbering_total, info.title)):
                 progress.done += 1
                 self.cb.item(entry.index, "Skipped (already downloaded)")
-                self.cb.log("INFO", f"Item {entry.index}/{total} already downloaded, skipping: {stem}")
+                self.cb.log("INFO", f"Item {where} already downloaded, skipping: {done_file.name if done_file else stem}")
                 self.cb.playlist(progress.done, total, progress.failed + progress.skipped)
                 continue
-            self.cb.title(entry.title)
-            self.cb.thumbnail(entry.thumbnail or info.thumbnail)
+            if entry.title:
+                self.cb.title(entry.title)
+            if entry.thumbnail:                 # the item's own picture; the playlist cover is never used for tracks
+                self.cb.thumbnail(entry.thumbnail)
             self.cb.item(entry.index, "Downloading")
-            self.cb.log("INFO", f"Playlist item {entry.index}/{total}: {entry.title}")
+            self.cb.log("INFO", f"Playlist item {where}: {entry.title or entry.url}")
             entry_platform = detect_platform(entry.url)
             try:
                 result = self.fallback.run(
                     entry.url, entry_platform, self.task.quality, self.cookies, folder,
-                    (lambda _title, _stem=stem: _stem), self.cb.progress, self.cb.log, self.cancel,
+                    stem_for, self.cb.progress, self.cb.log, self.cancel,
                     self.cb.engine, title_hint=entry.title, noplaylist=True,
                     resume_key=f"{self.task.id}-{entry.index}" if self._keep_partials() else "",
                 )
             except DownloadFailed as failed:
                 if failed.resumable:   # connection lost: stop the playlist here, finished items are kept
                     self.cb.item(entry.index, "Interrupted")
-                    self.cb.log("WARNING", f"Playlist paused at item {entry.index}/{total}: {progress.summary()}.")
+                    self.cb.log("WARNING", f"Playlist paused at item {where}: {progress.summary()}.")
                     return TaskStatus.INTERRUPTED, WAITING_NETWORK_MESSAGE
                 progress.failed += 1
+                if failed.info.kind == network.RATE_LIMIT:
+                    # The site refused further requests even after long waits: going on would only fail every
+                    # remaining track too. Stop here; finished tracks are kept and Retry continues the rest.
+                    self.cb.item(entry.index, "Rate limited")
+                    left = total - position
+                    progress.skipped += left
+                    self.cb.log("ERROR", f"Stopped at item {where}: the site's rate limit is still active. "
+                                         f"{left} item(s) were not attempted. Wait about 10 minutes, then use Retry - "
+                                         "finished tracks are skipped.")
+                    self._record(entry.title, entry.url, entry_platform, STATUS_FAILED, folder,
+                                 error=failed.info.message, thumbnail=entry.thumbnail)
+                    self.cb.playlist(progress.done, total, progress.failed + progress.skipped)
+                    break
                 self.cb.item(entry.index, "Failed")
-                self.cb.log("ERROR", f"Item {entry.index}/{total} failed: {failed.info.message}. Continuing with the next item.")
+                self.cb.log("ERROR", f"Item {where} failed: {failed.info.message}. Continuing with the next item.")
                 self._record(entry.title, entry.url, entry_platform, STATUS_FAILED, folder, error=failed.info.message,
                              thumbnail=entry.thumbnail)
             else:
                 progress.done += 1
                 self.cb.item(entry.index, "Done")
-                self._after_download(result.file_path, entry.thumbnail or info.thumbnail)
+                own_thumb = entry.thumbnail or result.thumbnail      # each track keeps its own artwork
+                if own_thumb and not entry.thumbnail:
+                    self.cb.thumbnail(own_thumb)
+                self._after_download(result.file_path, own_thumb)
+                playlist_manager.mark_finished(folder, item_key, result.file_path)
                 self._record(result.title or entry.title, entry.url, entry_platform, STATUS_COMPLETED, folder, result,
-                             thumbnail=entry.thumbnail)
+                             thumbnail=own_thumb)
             self.cb.playlist(progress.done, total, progress.failed + progress.skipped)
 
         summary = progress.summary()

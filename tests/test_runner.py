@@ -86,7 +86,7 @@ def test_playlist_folder_index_and_isolation(tmp_path):
     runner, history, rec = build(tmp_path, [engine], url="https://www.youtube.com/playlist?list=PL1")
     status, msg = runner.run()
     folder = tmp_path / "dl" / "Python Course"
-    names = sorted(p.name for p in folder.iterdir())
+    names = sorted(p.name for p in folder.iterdir() if not p.name.startswith('.'))
     assert names == ["01 - Lesson 1.mp4", "04 - Lesson 4.mp4"]      # indexes preserved, no temp leftovers
     assert status == TaskStatus.COMPLETED and "Completed with problems" in msg
     statuses = sorted(r.status for r in history.search())
@@ -104,7 +104,7 @@ def test_playlist_resume_skips_existing(tmp_path):
     runner2, _, rec2 = build(tmp_path, [engine2], url="https://www.youtube.com/playlist?list=PL1")
     assert runner2.run()[0] == TaskStatus.COMPLETED
     assert not engine2.calls and sum("already downloaded" in m for _, m in rec2.logs) == 3
-    assert len(list((tmp_path / "dl" / "Python Course").iterdir())) == 3
+    assert len([p for p in (tmp_path / "dl" / "Python Course").iterdir() if not p.name.startswith(".")]) == 3
 
 
 def test_playlist_cancel_keeps_completed_entries(tmp_path):
@@ -118,7 +118,7 @@ def test_playlist_cancel_keeps_completed_entries(tmp_path):
     runner, history, _ = build(tmp_path, [engine], url="https://www.youtube.com/playlist?list=PL1", cancel=token)
     status, _ = runner.run()
     assert status == TaskStatus.CANCELLED
-    assert [p.name for p in (tmp_path / "dl" / "Python Course").iterdir()] == ["01 - Lesson 1.mp4"]
+    assert [p.name for p in (tmp_path / "dl" / "Python Course").iterdir() if not p.name.startswith(".")] == ["01 - Lesson 1.mp4"]
     assert len(history.search()) == 1
 
 
@@ -134,7 +134,7 @@ def test_duplicate_titles_get_distinct_files(tmp_path):
     info.entries[1].title = "Lesson 1"
     runner, _, _ = build(tmp_path, [named_engine(info)], url="https://www.youtube.com/playlist?list=PL1")
     assert runner.run()[0] == TaskStatus.COMPLETED
-    assert sorted(p.name for p in (tmp_path / "dl" / "Python Course").iterdir()) == ["01 - Lesson 1.mp4", "02 - Lesson 1.mp4"]
+    assert sorted(p.name for p in (tmp_path / "dl" / "Python Course").iterdir() if not p.name.startswith(".")) == ["01 - Lesson 1.mp4", "02 - Lesson 1.mp4"]
 
 
 def test_watch_link_with_list_downloads_the_whole_playlist(tmp_path):
@@ -142,7 +142,7 @@ def test_watch_link_with_list_downloads_the_whole_playlist(tmp_path):
     runner, history, rec = build(tmp_path, [engine], url="https://www.youtube.com/watch?v=id1&list=PL1&index=1")
     status, _ = runner.run()
     assert status == TaskStatus.COMPLETED
-    assert sorted(p.name for p in (tmp_path / "dl" / "Python Course").iterdir()) == [
+    assert sorted(p.name for p in (tmp_path / "dl" / "Python Course").iterdir() if not p.name.startswith(".")) == [
         "01 - Lesson 1.mp4", "02 - Lesson 2.mp4", "03 - Lesson 3.mp4"]
     assert rec.playlist_calls[-1] == (3, 3, 0)
 
@@ -160,7 +160,7 @@ def test_only_selected_playlist_items_are_downloaded(tmp_path):
     runner.task.playlist_items = "2,5"
     status, _ = runner.run()
     assert status == TaskStatus.COMPLETED
-    assert sorted(p.name for p in (tmp_path / "dl" / "Python Course").iterdir()) == ["02 - Lesson 2.mp4", "05 - Lesson 5.mp4"]
+    assert sorted(p.name for p in (tmp_path / "dl" / "Python Course").iterdir() if not p.name.startswith(".")) == ["02 - Lesson 2.mp4", "05 - Lesson 5.mp4"]
     assert len(engine.calls) == 2 and rec.playlist_calls[-1] == (2, 2, 0)
 
 
@@ -184,3 +184,37 @@ def test_playlist_item_statuses_are_reported(tmp_path):
     assert status == TaskStatus.COMPLETED
     assert (1, "Downloading") in events and (1, "Done") in events and (3, "Done") in events
     assert (2, "Skipped (already downloaded)") in events and (2, "Downloading") not in events
+
+
+def test_playlist_tracks_never_reuse_the_playlist_cover(tmp_path, monkeypatch):
+    """Each track is processed with its own artwork; the playlist cover is never applied to tracks."""
+    from core import task_runner
+    info = playlist_info(3)
+    info.thumbnail = "https://img/PLAYLIST-COVER.jpg"
+    for e in info.entries:
+        e.thumbnail = f"https://img/track{e.index}.jpg"
+    info.entries[1].thumbnail = ""                      # a track whose own picture is not known
+    seen = []
+    monkeypatch.setattr(task_runner.thumbnail_tools, "process",
+                        lambda settings, ffmpeg, path, thumb, log: seen.append(thumb))
+    runner, history, rec = build(tmp_path, [named_engine(info)], url="https://www.youtube.com/playlist?list=PL1")
+    runner.run()
+    assert seen == ["https://img/track1.jpg", "", "https://img/track3.jpg"]      # never the playlist cover
+    stored = {r.title: r.thumbnail for r in history.search()}
+    assert all("PLAYLIST-COVER" not in t for t in stored.values())
+
+
+def test_resume_skips_finished_tracks_of_a_folder_without_progress_file(tmp_path):
+    """Tracks finished by an older version (no .vd_done.json) are recognised by their number prefix."""
+    info = playlist_info(3)
+    for e in info.entries:
+        e.title = ""                                    # titles unknown when the list is re-read
+    folder = tmp_path / "dl" / "Python Course"
+    folder.mkdir(parents=True)
+    (folder / "01 - Real name.mp4").write_bytes(b"x" * 10)
+    runner, _, rec = build(tmp_path, [named_engine(info)], url="https://www.youtube.com/playlist?list=PL1")
+    status, _ = runner.run()
+    assert status == TaskStatus.COMPLETED
+    assert any("Item 1/3" in m and "already downloaded" in m for _, m in rec.logs)
+    names = sorted(p.name for p in folder.iterdir() if not p.name.startswith("."))
+    assert len([n for n in names if n.startswith("01 - ")]) == 1          # not downloaded twice

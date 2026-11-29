@@ -1,9 +1,10 @@
 """Playlist helpers: folder naming, per-entry filenames and completion tracking."""
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from engines.base_engine import MediaInfo, PlaylistEntry
 from utils import file_manager
@@ -40,6 +41,41 @@ def entry_stem(template: str, entry: PlaylistEntry, total: int, playlist_title: 
         template, title=entry.title, index=entry.index, total=total,
         media_id=entry.id, playlist=playlist_title,
     )
+
+
+_MANIFEST = ".vd_done.json"
+
+
+def _load_manifest(folder: Path) -> dict:
+    try:
+        data = json.loads((Path(folder) / _MANIFEST).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def finished_file(folder: Path, key: str) -> Optional[Path]:
+    """The file a previous run saved for this playlist item (looked up by the item's id, not its title - titles are
+    often unknown when a task restarts), or None when it was never finished or the file was deleted."""
+    name = _load_manifest(folder).get(str(key or ""))
+    if not name:
+        return None
+    path = Path(folder) / str(name)
+    return path if path.is_file() and path.stat().st_size > 0 else None
+
+
+def mark_finished(folder: Path, key: str, file_path: Path) -> None:
+    """Remember that this item is done, so Pause/Resume, a restart or Retry continues instead of starting over."""
+    if not key:
+        return
+    data = _load_manifest(folder)
+    data[str(key)] = Path(file_path).name
+    try:
+        tmp = Path(folder) / (_MANIFEST + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=0), encoding="utf-8")
+        tmp.replace(Path(folder) / _MANIFEST)
+    except OSError:
+        pass                      # progress tracking is a convenience; never fail a download because of it
 
 
 def already_downloaded(folder: Path, stem: str) -> bool:

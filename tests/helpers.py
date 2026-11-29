@@ -28,6 +28,12 @@ class FakeFfmpeg(FfmpegManager):
             return ValidationResult(False, "The output file is empty.")
         return ValidationResult(True, "ok")
 
+    def validate_audio_file(self, path, expected_duration=None):
+        return self.validate_output(path, expect_video=False)
+
+    def validate_video_file(self, path, expected_duration=None, expect_audio=True):
+        return self.validate_output(path, expect_video=True)
+
     def validate_media(self, path):
         path = Path(path)
         if not path.is_file() or path.stat().st_size == 0:

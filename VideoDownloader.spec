@@ -6,7 +6,7 @@
 #  * upx=False on purpose: UPX makes every start slower (decompression) and is a common antivirus false-positive
 #    trigger. It only shrinks the download size.
 # One-folder build:   pyinstaller --noconfirm --clean VideoDownloader.spec
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 datas, binaries, hiddenimports = [("assets", "assets")], [], [
     "yt_dlp", "pytubefix", "gallery_dl", "you_get", "gallery_dl.__main__", "you_get.__main__",
@@ -18,6 +18,17 @@ for package in ("yt_dlp", "pytubefix", "gallery_dl", "you_get"):
     datas += d
     binaries += b
     hiddenimports += h
+
+# HTTPS certificates must be inside the exe folder (certifi's cacert.pem; curl_cffi uses it too).
+datas += collect_data_files("certifi")
+try:
+    d, b, h = collect_all("curl_cffi")
+    datas += d
+    binaries += b
+    hiddenimports += h
+except Exception:
+    pass            # curl_cffi is optional; without it browser impersonation is simply not used
+hiddenimports += ["certifi", "truststore"]
 
 a = Analysis(
     ["main.py"], pathex=["."], binaries=binaries, datas=datas, hiddenimports=hiddenimports,

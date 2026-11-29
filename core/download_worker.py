@@ -95,6 +95,49 @@ class DownloadWorker(QThread):
             self.task_done.emit(task_id, status, message)
 
 
+class EntryResolveWorker(QThread):
+    """Stage B of playlist loading: fills in titles/thumbnails/durations of playlist items in the background,
+    one throttled request at a time (see utils/rate_limiter). The GUI is updated as each item arrives."""
+
+    entry_updated = pyqtSignal(str, object)       # url, PlaylistEntry (already updated)
+    progress = pyqtSignal(str, int, int)          # url, done, total
+    summary = pyqtSignal(str, object)             # url, {"resolved": n, "unavailable": n, "unresolved": n}
+    log_message = pyqtSignal(str, str)
+
+    def __init__(self, url: str, info: MediaInfo, cookies: CookieConfig, workers: int = 2,
+                 min_interval_ms: int = 500, indexes: Optional[list] = None, parent: Optional[Any] = None) -> None:
+        super().__init__(parent)
+        self.url = url
+        self._info = info
+        self._cookies = cookies
+        self._workers = workers
+        self._interval = max(0, int(min_interval_ms)) / 1000.0
+        self._indexes = indexes
+        self._stop = False
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        try:
+            engine = next((e for e in default_engines() if e.name == "yt-dlp"), None)
+            if engine is None or not engine.is_installed():
+                return
+            callback = make_log_callback("info", lambda level, msg: self.log_message.emit(level, msg))
+            counts = engine.resolve_entries(
+                self._info, self._cookies, callback,
+                on_update=lambda entry: self.entry_updated.emit(self.url, entry),
+                should_stop=lambda: self._stop, indexes=self._indexes, workers=self._workers,
+                min_interval=self._interval,
+                on_progress=lambda done, total: self.progress.emit(self.url, done, total),
+            )
+            self.summary.emit(self.url, counts)
+        except Exception as exc:              # never let a lookup problem crash the app
+            log.error("Entry resolve worker error: %s", traceback.format_exc())
+            self.log_message.emit("ERROR", classify_error(exc).message)
+            self.summary.emit(self.url, {"resolved": 0, "unavailable": 0, "unresolved": -1})
+
+
 class QuickPreviewWorker(QThread):
     """Instant preview (title + thumbnail) for YouTube links, before the slow full extraction finishes."""
 

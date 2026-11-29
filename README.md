@@ -65,7 +65,8 @@ Four download engines · real pause/resume · smart network recovery · playback
 - Whole playlists into a folder named after them (`001 - Title.mp4`).
 - **Checkable list** with thumbnails, duration badges, sizes and live per-item status.
 - Click anywhere on a row to select/deselect it. All thumbnails preload in parallel.
-- SoundCloud sets get real track names and artwork.
+- **Two-stage loading:** the list appears at once (stage A), then titles, artwork and durations fill in as they are resolved (stage B): `Resolving metadata: 18 / 25 tracks`. Missing data shows as *Loading… / Deleted / Private / Unavailable*, never a made-up name.
+- Deleted/private tracks stay in the list with a reason; **Retry unresolved** re-asks only the tracks that failed.
 
 </td>
 </tr>
@@ -97,7 +98,8 @@ Four download engines · real pause/resume · smart network recovery · playback
 | Platform | Engines tried (in order) |
 |---|---|
 | **YouTube** | yt-dlp → pytubefix |
-| **TikTok · Instagram · X/Twitter · Facebook · SoundCloud** | yt-dlp → gallery-dl → you-get |
+| **SoundCloud** (incl. `on.soundcloud.com` short links) | **yt-dlp only** – gallery-dl/you-get cannot read its tracks |
+| **TikTok · Instagram · X/Twitter · Facebook** | yt-dlp → gallery-dl → you-get |
 | **Vimeo** | yt-dlp → you-get |
 | **Any other site** | yt-dlp → gallery-dl → you-get |
 
@@ -219,6 +221,8 @@ Plain-language error explanations by category, **Show technical details**, **Cop
 | Save thumbnail beside the download | Off | Writes `<title>.jpg` (never overwrites) |
 | Embed thumbnail in MP3 | On | Cover art inside MP3 files |
 | Download connections | 8 | Parallel fragments / range requests (1–16) |
+| Request throttle (SoundCloud) | 500 ms | Minimum gap between metadata requests (SoundCloud allows ≈600 requests / 10 min) |
+| Playlist lookups at once | 2 | Simultaneous per-track metadata lookups (1–8) |
 | Use aria2c | Off | Multi-connection transfers if aria2c is installed |
 | Speed limit | Unlimited | KB/s per download |
 | If a file already exists | Keep both | Keep both (adds a number), skip, or overwrite |
@@ -298,6 +302,12 @@ The old sort order ranked AV1 > VP9 > H.264 while the default container was MP4,
 ### ⏯️ Pause &amp; resume
 Pause raises a stop request honoured at the engine's next progress callback. The partial file stays in `<download folder>/.vdl_tmp/<task id>` with a small state file (URL + quality signature). Resume reuses that folder and yt-dlp continues (`continuedl`); a partial written for a different URL/quality, or an empty one, is discarded. Resume continues from the previous position wherever the server supports HTTP range requests (YouTube does). Old partial folders (7+ days) are cleaned.
 
+### 🎵 SoundCloud playlists
+1. **Discovery** – one yt-dlp request resolves the short link, follows the site's own pagination and returns every entry in order (no item limit). Duplicates are dropped (original positions are kept); if the site reports more tracks than were returned you get a warning and **Retry**.
+2. **Metadata** – existing data is used first; only items missing a title/thumbnail are looked up, through one **shared rate limiter** (min. gap, 2 at a time by default). HTTP 429 → `Retry-After` is honoured, otherwise exponential back-off with jitter, and *every* worker pauses. Results are cached, so re-analysing does not repeat requests.
+3. **Audio** – SoundCloud is audio: files are validated with `validate_audio_file` (audio stream + duration), never required to have video.
+4. **Selection** – a checkbox is separate from metadata status. Deleted/private tracks stay visible (not selectable); *Select all / none* act on every selectable item.
+
 ### 🌐 Network recovery
 Timeouts, DNS failures, resets and temporary file locks (`WinError 32`) are retried with `delay = initial × 2^(attempt−1)` (capped at 120 s). When retries run out the task becomes **Interrupted**, partial data is kept and a lightweight probe checks the network every 15 s; when it succeeds the task resumes by itself. Finished files and finished playlist items are never downloaded again.
 
@@ -371,6 +381,9 @@ Push the project to GitHub and run **Actions → Build Windows exe and installer
 | Problem | What to do |
 |---|---|
 | `Unexpected response from webpage request` (TikTok…) | Site changed → **Diagnostics → Dependencies → Update download engines**, restart. In the exe build, rebuild with `make_exe.bat` |
+| `HTTP Error 429` on SoundCloud | Rate limit. The app already throttles, honours `Retry-After`, backs off with jitter and pauses *all* workers together. Raise *Request throttle*, lower *Playlist lookups at once*, wait a few minutes, then **Retry unresolved**. Avoid re-pasting the same playlist repeatedly (results are cached) |
+| `no video stream (audio only)` for a SoundCloud track | Fixed: audio platforms/files are validated as audio (`validate_audio_file`); video downloads are still checked as video |
+| `unable to get local issuer certificate` / `curl: (60)` | Certificate problem. The app retries without browser impersonation, uses certifi (bundled in the exe) and the Windows store (`truststore`); check PC date/time and antivirus HTTPS scanning. Verification is never disabled |
 | Downloads suddenly fail on one site | `pip install -U yt-dlp pytubefix gallery-dl you-get` |
 | `No supported JavaScript runtime could be found` | Install Deno (`winget install DenoLand.Deno`) and restart |
 | "Requested format is not available" | Install FFmpeg + a JS runtime; update `yt-dlp[default]` |
@@ -430,3 +443,17 @@ tests/                    pytest suite
 ## ⚖️ Legal
 
 Download only content you have the right to download and respect each site's terms of service and copyright law. This project is a front end for open-source libraries and does not circumvent DRM.
+
+---
+
+## 🇸🇦 بالعربية
+
+**التشغيل من الكود:** `pip install -r requirements.txt` ثم `python main.py`، وثبّت FFmpeg وDeno (`winget install Gyan.FFmpeg` و`winget install DenoLand.Deno`).
+
+**الاستخدام:** الصق الرابط وسيُحلَّل تلقائياً. للبلاي لست تظهر قائمة بالفيديوهات مع صورها ومدتها لتختار منها، والنقر على أي مكان في الصف يحدده أو يلغي تحديده. أزرار Pause / Resume / Cancel في بطاقة التقدم وفي صفحة Queue. عند انقطاع الإنترنت تصبح المهمة Interrupted وتُستكمل تلقائياً عند عودة الاتصال.
+
+**بناء ملف EXE والمثبّت (على ويندوز):** ضع المشروع في مسار إنجليزي مثل `C:\vd\video_downloader` وشغّل `make_exe.bat`. الناتج:
+- `dist\VideoDownloader\VideoDownloader.exe` ← البرنامج نفسه، يفتح مباشرة.
+- `installer\VideoDownloader_Setup.exe` ← معالج التثبيت (اختيار المجلد، اختصار سطح المكتب وقائمة Start، خيار تشغيل البرنامج في النهاية، وإزالة تثبيت نظيفة).
+
+**خطأ `Unexpected response from webpage request`:** الموقع غيّر صفحته ← Diagnostics ثم Dependencies ثم **Update download engines**، ثم أعد تشغيل البرنامج.

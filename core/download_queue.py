@@ -245,7 +245,12 @@ class DownloadQueue:
     def retry(self, task_id: str) -> bool:
         with self._lock:
             task = self.get(task_id)
-            if task is None or task.status not in (TaskStatus.FAILED, TaskStatus.CANCELLED):
+            if task is None:
+                return False
+            # A playlist that finished "with problems" can be retried: finished tracks are skipped, so only the
+            # failed/missing ones are downloaded again.
+            partly_done = task.status == TaskStatus.COMPLETED and "problems" in (task.error or "")
+            if task.status not in (TaskStatus.FAILED, TaskStatus.CANCELLED) and not partly_done:
                 return False
             task.status, task.error, task.progress = TaskStatus.PENDING, "", 0.0
             self._persist(task)

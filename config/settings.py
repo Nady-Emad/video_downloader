@@ -28,6 +28,8 @@ DEFAULTS: Dict[str, Any] = {
     "auto_process_queue": True,
     "auto_resume_network": True,
     "download_connections": 8,          # parallel connections/fragments per download (1-16)
+    "request_throttle_ms": 500,         # minimum gap between metadata requests to rate-limited sites (SoundCloud)
+    "metadata_workers": 2,              # simultaneous metadata lookups for playlist items (1-8)
     "use_aria2c": False,                # use aria2c for multi-connection transfers when installed
     "preferred_codec": "auto",          # auto | h264 | vp9 | av1
     "compat_mode": True,                # MP4 + H.264 + AAC (re-encodes only when needed)

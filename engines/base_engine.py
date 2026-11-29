@@ -128,6 +128,18 @@ class PlaylistEntry:
     thumbnail: str = ""
     duration: Optional[int] = None       # seconds, when the playlist listing provides it
     size: Optional[int] = None           # bytes, only when the source states it
+    uploader: str = ""
+    status: str = "ok"                   # ok | loading (metadata still being resolved) | deleted | private |
+                                         # unavailable | rate_limited | failed
+    error: str = ""                      # readable reason when status is not ok/loading
+
+    @property
+    def needs_metadata(self) -> bool:
+        return self.available and bool(self.url) and (not self.title or not self.thumbnail)
+
+    @property
+    def retryable(self) -> bool:
+        return self.status in ("rate_limited", "failed")
 
 
 @dataclass
@@ -141,6 +153,8 @@ class MediaInfo:
     thumbnail: str = ""
     is_playlist: bool = False
     entries: List[PlaylistEntry] = field(default_factory=list)
+    expected_count: int = 0              # entries the site says the playlist has (0 = unknown)
+    duplicates_removed: int = 0
     formats: List[FormatInfo] = field(default_factory=list)
 
 
@@ -167,6 +181,7 @@ class DownloadResult:
     container: str = ""
     size: int = 0
     skipped_existing: bool = False
+    thumbnail: str = ""          # this item's own artwork URL (never the playlist cover)
 
 
 # ----------------------------------------------------------------------------- engine interface

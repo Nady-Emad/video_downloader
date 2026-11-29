@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gc
+import random
 import hashlib
 import threading
 from dataclasses import replace
@@ -10,12 +11,14 @@ from typing import Callable, List, Optional, Sequence, Tuple
 
 from core.cookie_manager import CookieConfig, prepare_private_copy
 from core.ffmpeg_manager import FfmpegManager
+from core.platform_detector import SOUNDCLOUD, YOUTUBE
 from core.quality_manager import QualitySpec
 from engines.base_engine import (
     BaseEngine, CancelToken, DownloadCancelled, DownloadRequest, DownloadResult, EngineError, LogCallback,
     ProgressCallback, ProgressInfo,
 )
-from utils import file_manager
+from utils import file_manager, network
+from utils.rate_limiter import backoff_with_jitter, limiter_for
 from utils.network import (
     CANCELLED, UNKNOWN, UNSUPPORTED, ErrorInfo, classify_error, interruptible_sleep,
 )
@@ -55,6 +58,24 @@ class _TargetRegistry:
 
 
 _REGISTRY = _TargetRegistry()
+
+
+AUDIO_ONLY_PLATFORMS = {SOUNDCLOUD}
+_AUDIO_SUFFIXES = {".m4a", ".mp3", ".aac", ".opus", ".ogg", ".oga", ".wav", ".flac", ".weba"}
+
+
+def expects_video(quality: Optional[QualitySpec], platform: str, source: Path) -> bool:
+    """Which validation rules apply to a finished file.
+
+    * audio qualities and audio-only platforms (SoundCloud) -> audio rules (an audio stream is enough);
+    * a non-YouTube site that delivered a real audio file (.mp3/.m4a/.opus...) -> audio rules;
+    * everything else -> video rules: a video download without a video stream (e.g. AV1/Opus inside .mp4 that
+      shows a black picture, or audio in an .mp4) is rejected, whichever engine produced it."""
+    if quality is None or quality.is_audio or platform in AUDIO_ONLY_PLATFORMS:
+        return False
+    if platform != YOUTUBE and Path(source).suffix.lower() in _AUDIO_SUFFIXES:
+        return False
+    return True
 
 
 class FallbackManager:
@@ -208,7 +229,8 @@ class FallbackManager:
                 finally:
                     gc.collect()      # close file handles an interrupted engine left open (Windows WinError 32)
                 cancel.raise_if_cancelled()
-                return self._finalize(result, work, dest, name_for, title_hint, log_cb, quality, progress_cb, cancel)
+                return self._finalize(result, work, dest, name_for, title_hint, log_cb, quality, progress_cb, cancel,
+                                      platform)
             except DownloadCancelled:
                 keep = resumable and cancel.keep_partial
                 if cancel.reason == "pause" and not resumable:
@@ -227,6 +249,18 @@ class FallbackManager:
                 keep = resumable and last_info.transient     # network trouble: keep what was downloaded
                 if last_info.transient and attempt <= self.max_retries:
                     delay = self.backoff_delay(attempt)
+                    if last_info.kind == network.RATE_LIMIT:
+                        # Honour Retry-After, add jitter, and make every worker of this site wait (no retry storm).
+                        delay = max(last_info.retry_after or 0.0,
+                                    backoff_with_jitter(attempt, base=max(self.retry_delay, 1.0)))
+                        if platform == SOUNDCLOUD:
+                            # SoundCloud allows ~600 API requests per 10 minutes and sends no Retry-After, so a few
+                            # seconds never help (and every retry spends more of the quota): cool down properly.
+                            cool = self.RATE_LIMIT_COOLDOWN[min(attempt, len(self.RATE_LIMIT_COOLDOWN)) - 1]
+                            delay = max(delay, cool * (0.8 + 0.2 * random.random()))
+                            log_cb("WARNING", "SoundCloud rate limit reached (about 600 requests per 10 minutes). "
+                                              f"Waiting {delay:.0f}s, then continuing automatically.")
+                        limiter_for("soundcloud" if platform == SOUNDCLOUD else "default").penalize(delay)
                     log_cb("INFO", f"Retrying {engine.name} in {delay:g}s "
                                    f"(attempt {attempt + 1} of {self.max_retries + 1}).")
                     if not interruptible_sleep(delay, cancel.event):
@@ -243,6 +277,7 @@ class FallbackManager:
         raise DownloadFailed(last_info, [(engine.name, last_info)], resumable=keep)
 
     MAX_BACKOFF = 120.0
+    RATE_LIMIT_COOLDOWN = (60.0, 120.0, 240.0, 300.0, 300.0)      # SoundCloud, seconds per attempt
 
     def backoff_delay(self, attempt: int) -> float:
         """Exponential backoff: retry_delay, 2x, 4x, ... capped at MAX_BACKOFF seconds."""
@@ -251,14 +286,14 @@ class FallbackManager:
     def _finalize(self, result: DownloadResult, work: Path, dest: Path, name_for: NameFactory,
                   title_hint: str, log_cb: LogCallback, quality: Optional[QualitySpec] = None,
                   progress_cb: Optional[ProgressCallback] = None,
-                  cancel: Optional[CancelToken] = None) -> DownloadResult:
+                  cancel: Optional[CancelToken] = None, platform: str = "") -> DownloadResult:
         source = Path(result.file_path)
         if work not in source.parents:
             raise EngineError("The engine wrote outside its temporary folder.", "corrupted")
-        expect_video = quality is not None and not quality.is_audio
+        expect_video = expects_video(quality, platform, source)
 
         # 1. Validate with ffprobe (applies to every engine): video downloads must contain video.
-        check = self.ffmpeg.validate_output(source, expect_video=expect_video)
+        check = (self.ffmpeg.validate_video_file(source) if expect_video else self.ffmpeg.validate_audio_file(source))
         if not check.ok:
             raise EngineError(check.message, "corrupted")
         log_cb("INFO" if check.streams else "DEBUG", check.message)

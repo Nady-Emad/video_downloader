@@ -121,6 +121,8 @@ def validate_settings(values: Dict[str, Any]) -> List[str]:
     if update_url and not update_url.startswith("https://"):
         errors.append("The update address must start with https://")
     _int_in("download_connections", "Download connections", 1, 16)
+    _int_in("request_throttle_ms", "Request throttle (ms)", 0, 10000)
+    _int_in("metadata_workers", "Metadata lookups at once", 1, 8)
     _int_in("max_retries", "Maximum retry count", 0, 10)
     _int_in("retry_delay", "Retry delay (seconds)", 0, 600)
     _int_in("max_concurrent", "Maximum concurrent downloads", 1, 5)
